@@ -1,7 +1,10 @@
 package nspider
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -458,5 +461,72 @@ func TestGetCookiesSorted(t *testing.T) {
 	sp.SetCookies("https://example.com/path", "zebra=1; apple=2; mango=3")
 	if got := sp.GetCookies("https://example.com/path"); got != "apple=2;mango=3;zebra=1;" {
 		t.Fatalf("Cookie 输出应按名称排序: %q", got)
+	}
+}
+
+// TestConcurrentUpload 并发上传：会话并发上限控制 + 每请求进度回调隔离。
+func TestConcurrentUpload(t *testing.T) {
+	var received atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		buf, _ := io.ReadAll(r.Body)
+		if len(buf) < 4096 {
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		received.Add(1)
+		_, _ = w.Write([]byte("ok"))
+	})
+	sp := New()
+	sp.SetMaxConcurrent(2) // 会话级并发上限：4 个并发上传排队执行
+
+	dir := t.TempDir()
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			p := filepath.Join(dir, fmt.Sprintf("f%d.bin", i))
+			if err := os.WriteFile(p, bytes.Repeat([]byte("x"), 4096), 0o644); err != nil {
+				t.Errorf("写测试文件失败: %v", err)
+				return
+			}
+			var lastDone atomic.Int64
+			res := sp.UploadFile(srv.URL, "file", p, nil,
+				OptOnUploadProgress(func(done, total int64) { lastDone.Store(done) }))
+			if res.GetErr() != nil {
+				t.Errorf("上传 %d 失败: %v", i, res.GetErr())
+				return
+			}
+			if lastDone.Load() < 4096 {
+				t.Errorf("上传 %d 进度回调未到终点: %d", i, lastDone.Load())
+			}
+		}(i)
+	}
+	wg.Wait()
+	if n := received.Load(); n != 4 {
+		t.Fatalf("应收到 4 个上传，实际 %d", n)
+	}
+}
+
+// TestStreamUploadNoRetry 流式请求体不可重试：即使设置 OptRetry 也只发送一次。
+func TestStreamUploadNoRetry(t *testing.T) {
+	var attempts atomic.Int32
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		attempts.Add(1)
+		_, _ = io.Copy(io.Discard, r.Body)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	sp := New()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "f.bin")
+	if err := os.WriteFile(p, bytes.Repeat([]byte("x"), 2048), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	res := sp.UploadFile(srv.URL, "file", p, nil, OptRetry(2, 10*time.Millisecond))
+	if attempts.Load() != 1 {
+		t.Fatalf("流式上传不可重试，实际发送 %d 次", attempts.Load())
+	}
+	if res.GetStatusCode() != 500 {
+		t.Fatalf("应返回 500，实际 %d", res.GetStatusCode())
 	}
 }

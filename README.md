@@ -186,6 +186,31 @@ res2 := sp.Send("PUT", url, reader, knownSize,
 )
 ```
 
+### 并发上传
+
+```go
+sp := ns.New()
+sp.SetMaxConcurrent(4)         // 会话级上限：超出的上传自动排队（也可用 SetRateLimit 限 QPS）
+
+// 每个文件一个 goroutine；进度回调按请求隔离，并发安全
+var wg sync.WaitGroup
+for _, f := range files {
+	wg.Add(1)
+	go func(f string) {
+		defer wg.Done()
+		res := sp.UploadFile(url, "file", f, nil,
+			ns.OptOnUploadProgress(func(done, total int64) { /* 单文件进度 */ }),
+			ns.OptCancelGroup("job1"),   // 可选：归组，sp.CancelGroup("job1") 一键中止全部
+		)
+		_ = res.GetErr()
+	}(f)
+}
+wg.Wait()
+```
+
+- 上传走 send 核心：会话级限速/并发控制、`OptCancelGroup` 分组取消、代理池轮换对上传同样生效。
+- **流式请求体不可重试**：`UploadFile`/`Send` 设置 `OptRetry` 会被忽略（io.Reader 无法重读，重试会发出损坏的请求体），并记录一条 debug 日志。
+
 ## 回调（按请求隔离，并发安全）
 
 ```go

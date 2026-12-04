@@ -33,6 +33,15 @@ func newProgressReader(r io.Reader, total int64, ctx context.Context, cb func(do
 	return &progressReader{r: r, total: total, ctx: ctx, cb: cb, lastSend: time.Now()}
 }
 
+// Close 关闭底层读取器（若实现 io.Closer）：
+// 上传失败/被拒时调用，解除 io.Pipe 写协程的阻塞（如 UploadFile 的管道写协程）。
+func (p *progressReader) Close() error {
+	if rc, ok := p.r.(io.Closer); ok {
+		return rc.Close()
+	}
+	return nil
+}
+
 func (p *progressReader) Read(b []byte) (int, error) {
 	if p.ctx != nil {
 		select {
@@ -161,6 +170,11 @@ func (sp *Spider) send(method, rawURL string, body []byte, bodyReader io.Reader,
 	}
 	defer release()
 
+	// 流式请求体（Send/UploadFile 的 io.Reader）是一次性的，重试会发出损坏的请求体：禁用重试
+	if bodyReader != nil && ro.retryMax > 0 {
+		debugf(sp, "stream request body cannot be retried, OptRetry ignored")
+		ro.retryMax = 0
+	}
 	// 重试循环：网络错误或 5xx/429 时重试
 	maxTry := 1 + ro.retryMax
 	retryDelay := ro.retryWait
@@ -391,9 +405,17 @@ func (sp *Spider) sendOnce(method, rawURL string, body []byte, bodyReader io.Rea
 	}
 
 	if err != nil {
+		// 流式请求体发送失败后不可复用：关闭以解除管道写协程阻塞（如 UploadFile 的 io.PipeWriter）
+		if pr != nil {
+			_ = pr.Close()
+		}
 		res.err = err
 		res.resBytes = []byte(err.Error())
 		return
+	}
+	// 服务器提前拒绝上传（如 413/5xx）：请求体未发完，同样关闭解除阻塞
+	if pr != nil && httpRes.StatusCode >= 400 {
+		_ = pr.Close()
 	}
 	// 上传完成：触发最终进度回调（确保 100% 通知）
 	if pr != nil {
