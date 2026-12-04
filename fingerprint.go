@@ -197,9 +197,9 @@ func buildSurfClient(sp *Spider, ro *requestOptions) (*http.Client, error) {
 		b = ja.RandomizedNoALPN()
 	}
 
-	// 代理映射：优先显式代理（HTTP/SOCKS5 URL 均支持），其次环境变量
-	if sp.proxyURL != "" {
-		b = b.Proxy(g.String(strings.TrimSpace(sp.proxyURL)))
+	// 代理映射：代理池轮换优先，其次默认代理（HTTP/SOCKS5 URL 均支持），最后环境变量
+	if proxyURL := sp.nextProxy(); proxyURL != "" {
+		b = b.Proxy(g.String(strings.TrimSpace(proxyURL)))
 	} else if sp.proxyAuto {
 		if env := envProxy(); env != "" {
 			b = b.Proxy(g.String(env))
@@ -214,6 +214,25 @@ func buildSurfClient(sp *Spider, ro *requestOptions) (*http.Client, error) {
 	// HTTP/3 (QUIC) 指纹
 	if ro.http3 {
 		b = b.ForceHTTP3()
+	}
+
+	// DNS over TLS（防 DNS 污染/劫持，仅指纹模式生效）
+	if ro.dnsOverTLS != "" {
+		dot := b.DNSOverTLS()
+		switch ro.dnsOverTLS {
+		case "google":
+			b = dot.Google()
+		case "cloudflare":
+			b = dot.Cloudflare()
+		case "adguard":
+			b = dot.AdGuard()
+		case "alidns", "ali":
+			b = dot.Ali()
+		case "quad9":
+			b = dot.Quad9()
+		default:
+			debugf(sp, "未知的 DNSOverTLS 预设: %s（可选 google/cloudflare/adguard/alidns/quad9）", ro.dnsOverTLS)
+		}
 	}
 
 	result := b.Build()

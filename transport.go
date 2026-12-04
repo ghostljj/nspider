@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"time"
 
 	"golang.org/x/net/proxy"
 )
@@ -23,6 +24,17 @@ func buildTransport(sp *Spider, ro *requestOptions) *http.Transport {
 		IdleConnTimeout:       ro.idleConnTimeout,
 	}
 
+	// 连接池参数（高并发采集调优）
+	if ro.maxIdleConns > 0 {
+		ts.MaxIdleConns = ro.maxIdleConns
+	}
+	if ro.maxIdleConnsPerHost > 0 {
+		ts.MaxIdleConnsPerHost = ro.maxIdleConnsPerHost
+	}
+	if ro.maxConnsPerHost > 0 {
+		ts.MaxConnsPerHost = ro.maxConnsPerHost
+	}
+
 	// TLS 配置：优先自定义证书；其次按 verify 决定是否跳过校验
 	tlsCfg := &tls.Config{InsecureSkipVerify: !sp.verify}
 	if sp.tlsConfig != nil {
@@ -35,9 +47,9 @@ func buildTransport(sp *Spider, ro *requestOptions) *http.Transport {
 	}
 	ts.TLSClientConfig = tlsCfg
 
-	// 代理：显式地址优先，其次环境变量
-	if sp.proxyURL != "" {
-		if u, err := url.Parse(strings.TrimSpace(sp.proxyURL)); err == nil && u != nil {
+	// 代理：代理池轮换（round-robin）优先，其次默认代理，最后环境变量
+	if proxyURL := sp.nextProxy(); proxyURL != "" {
+		if u, err := url.Parse(strings.TrimSpace(proxyURL)); err == nil && u != nil {
 			switch strings.ToLower(u.Scheme) {
 			case "http", "https":
 				ts.Proxy = http.ProxyURL(u)
@@ -55,6 +67,24 @@ func buildTransport(sp *Spider, ro *requestOptions) *http.Transport {
 	if ts.DialContext == nil {
 		dialer := newDialer(sp, ro)
 		ts.DialContext = dialer.DialContext
+	}
+
+	// TcpDelay：连接建立后注入延迟（限速/调试）
+	if ro.tcpDelay > 0 {
+		base := ts.DialContext
+		ts.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := base(ctx, network, addr)
+			if err != nil {
+				return nil, err
+			}
+			select {
+			case <-ctx.Done():
+				conn.Close()
+				return nil, ctx.Err()
+			case <-time.After(ro.tcpDelay):
+				return conn, nil
+			}
+		}
 	}
 	return ts
 }
@@ -134,8 +164,15 @@ func buildClient(sp *Spider, ro *requestOptions) *http.Client {
 // isSurfMode 判断当前是否启用浏览器指纹模式。
 func isSurfMode(sp *Spider) bool { return sp.fingerprint != BrowserDisabled }
 
-// debugf 输出调试日志（仅 SetDebug(true) 时）。
+// debugf 输出调试日志：优先使用 SetLogger 注入的日志器，否则打到 stdout（仅 SetDebug(true) 时）。
 func debugf(sp *Spider, format string, args ...interface{}) {
+	if sp == nil {
+		return
+	}
+	if sp.logger != nil {
+		sp.logger.Printf(format, args...)
+		return
+	}
 	if sp.debug {
 		fmt.Printf("[nspider-debug] "+format+"\n", args...)
 	}

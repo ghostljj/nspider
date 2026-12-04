@@ -44,6 +44,18 @@ func downloadFile(sp *Spider, strUrl, savePath string, ro *requestOptions) *Down
 		}
 	}
 
+	// 会话级限速与并发控制
+	waitCtx := ro.ctx
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	release, aerr := sp.acquire(waitCtx)
+	if aerr != nil {
+		result.Err = aerr
+		return result
+	}
+	defer release()
+
 	// 大文件兜底：整体超时偏小时改用读空闲超时控制（5 分钟无数据视为失败）
 	if ro.overallTimeout > 0 && ro.overallTimeout < 5*time.Minute && ro.readIdleTimeout == 0 {
 		ro.readIdleTimeout = 5 * time.Minute
@@ -126,6 +138,7 @@ func downloadFile(sp *Spider, strUrl, savePath string, ro *requestOptions) *Down
 	if ro.onResponse != nil {
 		ro.onResponse(httpRes)
 	}
+	sp.runOnResponseHooks(httpRes)
 	if httpRes.StatusCode >= 400 {
 		result.Err = fmt.Errorf("下载失败: HTTP %d", httpRes.StatusCode)
 		return result
@@ -179,6 +192,20 @@ func downloadFile(sp *Spider, strUrl, savePath string, ro *requestOptions) *Down
 			}
 		},
 	}
+	// 响应体大小上限保护（OptMaxResponseSize 设置时生效）
+	if ro.maxResponseSize > 0 {
+		// 注意：续传时上限按"本次应得字节数"计算
+		allowance := ro.maxResponseSize
+		if appendMode {
+			allowance = ro.maxResponseSize - resumeFrom
+			if allowance <= 0 {
+				allowance = 0
+			}
+		}
+		if allowance > 0 {
+			reader = io.LimitReader(reader, allowance+1)
+		}
+	}
 	stopIdle := readIdleMonitor(ctx, cancel, ro.readIdleTimeout, func() int64 { return dlCounter.Load() })
 	defer stopIdle()
 
@@ -187,6 +214,17 @@ func downloadFile(sp *Spider, strUrl, savePath string, ro *requestOptions) *Down
 		result.Err = fmt.Errorf("下载中断: %w", err)
 		result.Saved = resumeFrom + written
 		return result
+	}
+	if ro.maxResponseSize > 0 {
+		limit := ro.maxResponseSize
+		if appendMode {
+			limit = ro.maxResponseSize - resumeFrom
+		}
+		if written > limit {
+			result.Err = fmt.Errorf("响应体超过 OptMaxResponseSize 上限 %d 字节，已中断", ro.maxResponseSize)
+			result.Saved = resumeFrom + written
+			return result
+		}
 	}
 	result.Saved = resumeFrom + written
 	if ro.onDownloadProgress != nil {

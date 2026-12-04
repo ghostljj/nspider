@@ -3,6 +3,7 @@ package nspider
 import (
 	"context"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -25,6 +26,7 @@ type requestOptions struct {
 	headerAdds map[string][]string
 	referer    string
 	userAgent  string
+	explicitUA bool   // 用户是否通过 OptUserAgent 显式指定了 UA
 	cookie     string // 为当前 URL 设置 Cookie（写入 CookieJar）
 	cookieAll  string // 为当前 URL 及其根域同时设置 Cookie
 
@@ -47,6 +49,23 @@ type requestOptions struct {
 	ctx               context.Context // 请求上下文
 	retryMax          int             // 额外重试次数（网络错误或 5xx 时）
 	retryWait         time.Duration   // 重试间隔
+	honorRetryAfter   bool            // 是否尊重响应 Retry-After 头（默认 true）
+
+	// —— 响应体限制与流式 ——
+	maxResponseSize int64 // 响应体大小上限（字节，解压后计），0=不限制；超限中断并报错
+	streamBody      bool  // 流式模式：不缓存响应体，通过 res.BodyReader() 消费
+
+	// —— 连接池 ——
+	maxIdleConns        int // 最大空闲连接总数（0=默认无限制）
+	maxIdleConnsPerHost int // 每主机最大空闲连接数（0=Go 默认 2）
+	maxConnsPerHost     int // 每主机最大并发连接数（0=不限制）
+
+	// —— DNS ——
+	dnsOverTLS string // DNS over TLS 预设名（仅指纹模式生效）："google"/"cloudflare"/"adguard"/"alidns"/"quad9"
+
+	// —— 分组与延迟 ——
+	cancelGroup string        // 取消分组名：同组请求可被 CancelGroup 一次取消
+	tcpDelay    time.Duration // 连接建立后注入的延迟（限速/调试用）
 
 	// —— 下载 ——
 	resume bool // 断点续传（配合 DownloadFile 使用）
@@ -78,6 +97,9 @@ func newRequestOptions(sp *Spider, opts ...Option) *requestOptions {
 		http3:                 sp.http3,
 		retryMax:              0,
 		retryWait:             time.Second,
+		honorRetryAfter:       true,
+		maxResponseSize:       0,
+		streamBody:            false,
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -109,7 +131,10 @@ func OptReferer(referer string) Option {
 
 // OptUserAgent 覆盖本次请求的 User-Agent（即使指纹模式下也生效，注意会破坏指纹一致性）。
 func OptUserAgent(ua string) Option {
-	return newOption(func(ro *requestOptions) { ro.userAgent = ua })
+	return newOption(func(ro *requestOptions) {
+		ro.userAgent = ua
+		ro.explicitUA = true
+	})
 }
 
 // OptCookie 为当前 URL 设置 Cookie（写入 CookieJar），格式 "k1=v1;k2=v2"。
@@ -197,7 +222,8 @@ func OptContext(ctx context.Context) Option {
 	return newOption(func(ro *requestOptions) { ro.ctx = ctx })
 }
 
-// OptRetry 设置失败重试：网络错误或 HTTP 5xx 时额外重试 maxRetries 次，每次间隔 backoff。
+// OptRetry 设置失败重试：网络错误或 HTTP 5xx/429 时额外重试 maxRetries 次，每次间隔 backoff。
+// 响应带 Retry-After 头时自动延长等待（上限 5 分钟），可用 OptHonorRetryAfter(false) 关闭。
 func OptRetry(maxRetries int, backoff time.Duration) Option {
 	return newOption(func(ro *requestOptions) {
 		ro.retryMax = maxRetries
@@ -205,6 +231,61 @@ func OptRetry(maxRetries int, backoff time.Duration) Option {
 			ro.retryWait = backoff
 		}
 	})
+}
+
+// OptHonorRetryAfter 设置是否尊重 Retry-After 响应头（默认 true）。
+// 服务器返回 429/503 等状态并携带 Retry-After 时，重试等待取 max(backoff, Retry-After)。
+func OptHonorRetryAfter(honor bool) Option {
+	return newOption(func(ro *requestOptions) { ro.honorRetryAfter = honor })
+}
+
+// OptMaxResponseSize 设置响应体大小上限（字节，解压后计）。0=不限制。
+// 超限时中断读取并返回错误，防止异常服务器撑爆内存。
+func OptMaxResponseSize(max int64) Option {
+	return newOption(func(ro *requestOptions) { ro.maxResponseSize = max })
+}
+
+// OptStreamBody 启用流式响应：不缓存响应体，用 res.BodyReader() 逐块消费、
+// 用 res.Close() 关闭。此模式下 GetBytes/GetContent 返回空。
+func OptStreamBody(enable bool) Option {
+	return newOption(func(ro *requestOptions) { ro.streamBody = enable })
+}
+
+// ————————————————————————————— 连接池 —————————————————————————————
+
+// OptMaxIdleConns 设置所有主机合计的最大空闲连接数（0=默认无限制）。
+func OptMaxIdleConns(n int) Option {
+	return newOption(func(ro *requestOptions) { ro.maxIdleConns = n })
+}
+
+// OptMaxIdleConnsPerHost 设置每主机最大空闲连接数（0=Go 默认 2）。
+// 高并发采集同域站点时建议调大（如 100），避免频繁重建连接。
+func OptMaxIdleConnsPerHost(n int) Option {
+	return newOption(func(ro *requestOptions) { ro.maxIdleConnsPerHost = n })
+}
+
+// OptMaxConnsPerHost 设置每主机最大并发连接数（0=不限制）。
+// 用于限制对单站点的并发压力。
+func OptMaxConnsPerHost(n int) Option {
+	return newOption(func(ro *requestOptions) { ro.maxConnsPerHost = n })
+}
+
+// ————————————————————————————— DNS —————————————————————————————
+
+// OptDNSOverTLS 设置 DNS over TLS 预设（防 DNS 污染/劫持，仅指纹模式生效）。
+// 可选值："google"、"cloudflare"、"adguard"、"alidns"、"quad9"。
+func OptDNSOverTLS(provider string) Option {
+	return newOption(func(ro *requestOptions) { ro.dnsOverTLS = strings.ToLower(strings.TrimSpace(provider)) })
+}
+
+// OptCancelGroup 设置取消分组名：携带同组名的并发请求可被 sp.CancelGroup(name) 一次取消。
+func OptCancelGroup(group string) Option {
+	return newOption(func(ro *requestOptions) { ro.cancelGroup = group })
+}
+
+// OptTcpDelay 设置连接建立后注入的延迟（限速/调试用）。每次新建连接后等待该时长再发送请求。
+func OptTcpDelay(d time.Duration) Option {
+	return newOption(func(ro *requestOptions) { ro.tcpDelay = d })
 }
 
 // OptResume 启用断点续传（仅 DownloadFile 生效）：本地文件已存在时从已下载字节处继续。

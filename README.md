@@ -22,6 +22,8 @@ go get -u github.com/ghostljj/nspider
 - **失败重试**：网络错误 / 5xx 自动重试 + 退避
 - **编码自动检测**：GBK / GB18030 / Big5 / UTF-16 自动转码（基于 golang.org/x/text，替代老旧 mahonia）
 - **并发友好**：按请求回调（替代共享 channel，修复旧库并发竞态）、请求级 context、会话级一键取消
+- **工程化能力**：响应体大小上限防 OOM、连接池调优、会话级 OnRequest/OnResponse 钩子、流式响应体、QPS 限速、并发上限、代理池轮换、Cookie 持久化（断点续爬）、会话克隆、公共后缀 Cookie 防护
+- **进阶协议**：WebSocket 拨号（复用代理/TLS 配置）、DNS over TLS 预设（指纹模式）、Alt-Svc 自动升级 HTTP/3、Windows 系统代理（注册表静态代理）
 
 ## 快速开始
 
@@ -169,11 +171,119 @@ res := sp.Get(url,
 ## 重试 / 取消 / 上下文
 
 ```go
-res := sp.Get(url, ns.OptRetry(3, 500*time.Millisecond)) // 5xx/网络错误自动重试 3 次
+res := sp.Get(url, ns.OptRetry(3, 500*time.Millisecond)) // 5xx/429/网络错误自动重试
+// Retry-After 头会被自动尊重（重试等待取 max(backoff, Retry-After)，上限 5 分钟）
+// 可用 OptHonorRetryAfter(false) 关闭
 ctx, cancel := context.WithCancel(context.Background())
 res = sp.Get(url, ns.OptContext(ctx))                    // 请求级取消
 sp.CancelAll()                                           // 会话级全部取消
 sp := ns.SessionWithContext(ctx)                         // 会话绑定外部 ctx
+```
+
+## 响应体保护与流式消费
+
+```go
+// 大小上限：防异常服务器撑爆内存（解压后计）
+res := sp.Get(url, ns.OptMaxResponseSize(64<<20)) // 64MB 上限，超限中断报错
+
+// 流式模式：不缓存响应体，逐块消费（务必 Close）
+res := sp.Get(url, ns.OptStreamBody(true))
+br := res.BodyReader()
+defer res.Close()
+io.Copy(os.Stdout, br) // 或自定义读取逻辑
+```
+
+## 连接池调优（高并发采集）
+
+```go
+res := sp.Get(url,
+	ns.OptMaxIdleConns(200),        // 总空闲连接
+	ns.OptMaxIdleConnsPerHost(100), // 每主机空闲连接（Go 默认 2，爬同域必调）
+	ns.OptMaxConnsPerHost(50),      // 每主机并发连接上限
+)
+```
+
+## 会话级钩子 / 限速 / 并发控制
+
+```go
+sp.OnRequest(func(req *http.Request) {  // 每个请求发出前调用（可改头）
+	req.Header.Set("Authorization", "Bearer ...")
+})
+sp.OnResponse(func(resp *http.Response) { /* 统一记录日志 */ })
+
+sp.SetRateLimit(10)      // 全局 10 QPS
+sp.SetMaxConcurrent(8)   // 最多 8 个请求并发
+```
+
+## 代理池 / Cookie 持久化 / 会话克隆
+
+```go
+sp.SetProxyPool([]string{         // 每请求轮换，重试自动切换
+	"socks5://u:p@1.2.3.4:1080",
+	"socks5://u:p@5.6.7.8:1080",
+	"http://u:p@9.9.9.9:8080",
+})
+
+sp.SaveCookies("cookies.json")    // 会话结束前保存
+sp2 := ns.New()
+sp2.LoadCookies("cookies.json")   // 下次恢复登录态续爬
+
+sp3 := sp.Clone()                 // 克隆配置，全新 Cookie（多任务隔离）
+sp.SetSystemProxy()               // Windows：读取系统代理（注册表静态代理，不支持 PAC）
+```
+
+## WebSocket
+
+```go
+conn, resp, err := sp.WSDial("wss://example.com/ws", // 复用代理/TLS/本地 IP 配置
+	http.Header{"Origin": {"https://example.com"}},
+	ns.OptTimeout(10*time.Second),
+)
+if err == nil {
+	defer conn.Close()
+	defer resp.Body.Close()
+	conn.WriteMessage(1, []byte("hi"))
+}
+```
+
+## DNS over TLS / HTTP/3 自动升级
+
+```go
+sp := ns.New()
+sp.SetFingerprint(ns.BrowserChromeStable)
+res := sp.Get(url,
+	ns.OptDNSOverTLS("cloudflare"), // google/cloudflare/adguard/alidns/quad9（指纹模式）
+)
+// Alt-Svc：服务器响应头宣告 h3 后，后续同主机请求自动尝试 HTTP/3 升级（失败自动回退）
+```
+
+## 机器指纹差异化（单机防关联）
+
+```go
+sp := ns.New()
+sp.SetFingerprint(ns.BrowserChromeStable)
+// 固定 TLS 指纹，应用层差异化：Chrome 完整版本号(6种)×分辨率(8种)×编码(3种)×DNT(2种)×语言(4种)
+// 配置持久化到 JSON：同一台机器每次运行相同，不同机器互不相同（约 1152 种组合）
+cfg, _ := sp.EnableMachineFingerprint("machine_config/fingerprint.json")
+fmt.Println("本机特征:", cfg.FullVersion, cfg.ScreenWidth, cfg.DNT)
+```
+
+## 取消分组 / TcpDelay / 日志注入 / 调试打印
+
+```go
+// 命名分组：一次取消一组并发请求（组内最后一个请求结束后自动清理）
+res := sp.Get(url, ns.OptCancelGroup("job1"))
+sp.CancelGroup("job1")   // 取消整组
+sp.CancelGroupAll()      // 取消所有组
+
+sp.Get(url, ns.OptTcpDelay(100*time.Millisecond)) // 连接后注入延迟（限速/调试）
+
+sp.SetLogger(log.New(logFile, "nspider ", log.LstdFlags)) // 调试日志接入自有日志系统
+
+res.PrintInfo()          // 全套调试信息
+res.PrintReqHeader("User-Agent")  // 指定头
+res.PrintResSetCookie()  // Set-Cookie 列表
+res.PrintCookies(url)    // CookieJar 内容
 ```
 
 ## 与 gspider 的差异（重写要点）

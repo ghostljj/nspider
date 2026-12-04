@@ -2,10 +2,8 @@ package nspider
 
 import (
 	"crypto/x509"
-	"fmt"
 	"net"
 	"os"
-	"strconv"
 )
 
 // LoadCA 从字节加载 CA 证书池。
@@ -31,22 +29,3 @@ func isIPAddress(host string) bool {
 	}
 	return net.ParseIP(host) != nil
 }
-
-// println 简单输出（PrintInfo 使用）。
-func println(args ...interface{}) {
-	s := ""
-	for i, a := range args {
-		if i > 0 {
-			s += " "
-		}
-		if str, ok := a.(string); ok {
-			s += str
-		} else {
-			s += fmt.Sprint(a)
-		}
-	}
-	fmt.Println(s)
-}
-
-// itoa int 转字符串。
-func itoa(n int) string { return strconv.Itoa(n) }

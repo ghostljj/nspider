@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -147,35 +148,89 @@ func (sp *Spider) send(method, rawURL string, body []byte, bodyReader io.Reader,
 		sp.SetCookiesAll(rawURL, ro.cookieAll)
 	}
 
-	// 重试循环：网络错误或 5xx 时重试
+	// 会话级限速与并发控制（限速等待不计入 OptTimeout）
+	waitCtx := ro.ctx
+	if waitCtx == nil {
+		waitCtx = context.Background()
+	}
+	release, aerr := sp.acquire(waitCtx)
+	if aerr != nil {
+		res.err = aerr
+		res.resBytes = []byte(aerr.Error())
+		return res
+	}
+	defer release()
+
+	// 重试循环：网络错误或 5xx/429 时重试
 	maxTry := 1 + ro.retryMax
+	retryDelay := ro.retryWait
 	for attempt := 0; attempt < maxTry; attempt++ {
 		if attempt > 0 {
-			debugf(sp, "retry attempt=%d url=%s", attempt, res.reqUrl)
-			time.Sleep(ro.retryWait)
+			debugf(sp, "retry attempt=%d url=%s delay=%s", attempt, res.reqUrl, retryDelay)
+			time.Sleep(retryDelay)
 			// 重置响应对象
 			res = newResponse(sp)
 			res.reqUrl = u.String()
 		}
 		sp.sendOnce(method, rawURL, body, bodyReader, contentLength, ro, res)
-		if res.err == nil && res.statusCode < 500 {
+		if res.err == nil && res.statusCode < 500 && res.statusCode != 429 {
 			return res
 		}
 		if attempt == maxTry-1 {
 			return res
 		}
+		// 计算下次重试间隔：尊重 Retry-After（上限 5 分钟）
+		retryDelay = ro.retryWait
+		if ro.honorRetryAfter && res.resHeader != nil {
+			if ra := res.resHeader.Get("Retry-After"); ra != "" {
+				if d := parseRetryAfter(ra, time.Now()); d > retryDelay && d <= 5*time.Minute {
+					retryDelay = d
+				}
+			}
+		}
 	}
 	return res
+}
+
+// parseRetryAfter 解析 Retry-After 头：秒数或 HTTP 日期。
+func parseRetryAfter(value string, now time.Time) time.Duration {
+	value = strings.TrimSpace(value)
+	if value == "" {
+		return 0
+	}
+	if secs, err := strconv.Atoi(value); err == nil {
+		if secs <= 0 {
+			return 0
+		}
+		return time.Duration(secs) * time.Second
+	}
+	if t, err := http.ParseTime(value); err == nil {
+		if d := t.Sub(now); d > 0 {
+			return d
+		}
+	}
+	return 0
 }
 
 // sendOnce 单次请求尝试。
 func (sp *Spider) sendOnce(method, rawURL string, body []byte, bodyReader io.Reader, contentLength int64, ro *requestOptions, res *Response) {
 	method = strings.ToUpper(method)
 
+	// Alt-Svc 自动升级 HTTP/3：服务器曾宣告 h3 且本次未显式禁用时自动尝试（仅指纹模式）
+	roCopy := *ro
+	h3Used := false
+	if !roCopy.http3 && isSurfMode(sp) {
+		if pu, perr := url.Parse(rawURL); perr == nil && pu != nil && sp.altSvcGet(pu.Host) != "" {
+			roCopy.http3 = true
+			h3Used = true
+			debugf(sp, "alt-svc upgrade to http/3 for %s", pu.Host)
+		}
+	}
+
 	// 客户端：指纹模式用 Surf；失败时回退标准模式
 	var client *http.Client
 	if isSurfMode(sp) {
-		c, err := buildSurfClient(sp, ro)
+		c, err := buildSurfClient(sp, &roCopy)
 		if err != nil {
 			debugf(sp, "surf build failed: %v, fallback to std transport", err)
 		} else {
@@ -183,16 +238,25 @@ func (sp *Spider) sendOnce(method, rawURL string, body []byte, bodyReader io.Rea
 		}
 	}
 	if client == nil {
-		client = buildClient(sp, ro)
+		client = buildClient(sp, &roCopy)
 	}
 
-	// 上下文：外部 ctx / 会话 ctx → 派生可取消 ctx
+	// 上下文：外部 ctx / 分组 ctx / 会话 ctx → 派生可取消 ctx
 	parent := ro.ctx
 	if parent == nil {
 		parent = sp.baseCtx
 	}
+	if ro.cancelGroup != "" {
+		parent = sp.joinGroup(ro.cancelGroup, parent)
+		defer sp.leaveGroup(ro.cancelGroup)
+	}
 	ctx, cancel := context.WithCancelCause(parent)
-	defer cancel(nil)
+	// 流式模式下响应体归调用方消费，ctx 取消延迟到 res.Close()；其他模式随 sendOnce 返回取消
+	defer func() {
+		if !ro.streamBody {
+			cancel(nil)
+		}
+	}()
 
 	// 组装请求体与上传进度
 	var reqBody io.Reader
@@ -276,12 +340,28 @@ func (sp *Spider) sendOnce(method, rawURL string, body []byte, bodyReader io.Rea
 		}
 	}
 
+	// 机器指纹差异化特征（用户显式设置的头优先）
+	sp.applyMachineFingerprintHeaders(httpReq, ro)
+
+	// 会话级请求钩子（可修改请求头）
+	sp.runOnRequestHooks(httpReq)
+
 	// 发送请求
 	var httpRes *http.Response
 	httpRes, err = client.Do(httpReq)
 
+	// HTTP/3 尝试失败（QUIC 被 UDP 阻断等）→ 自动回退 HTTP/2 或 HTTP/1.1 重试一次
+	if err != nil && h3Used && isSurfMode(sp) {
+		roFallback := roCopy
+		roFallback.http3 = false
+		if c, e := buildSurfClient(sp, &roFallback); e == nil {
+			debugf(sp, "http3 request failed (%v), fallback to http/2 or http/1.1", err)
+			httpRes, err = c.Do(httpReq.Clone(httpReq.Context()))
+		}
+	}
+
 	// 指纹模式 + 代理失败时回退标准传输层重试一次（提升代理兼容性）
-	if err != nil && isSurfMode(sp) && (sp.proxyURL != "" || sp.proxyAuto) {
+	if err != nil && isSurfMode(sp) && (sp.proxyURL != "" || sp.proxyAuto || len(sp.proxyPool) > 0) {
 		debugf(sp, "surf request failed (%v), fallback to std transport", err)
 		fbClient := buildClient(sp, ro)
 		// 剔除指纹模式的魔法头（如 "Header-Order:"），标准传输层不支持
@@ -311,6 +391,35 @@ func (sp *Spider) sendOnce(method, rawURL string, body []byte, bodyReader io.Rea
 		pr.finish()
 	}
 
+	// 记录服务器 Alt-Svc 宣告（下次请求自动尝试 HTTP/3 升级）
+	sp.recordAltSvcFromResponse(httpRes)
+
+	// 流式模式：不消费响应体，交给调用方通过 res.BodyReader() 读取、res.Close() 关闭
+	if ro.streamBody {
+		reader := decompressReader(httpRes)
+		if ro.onDownloadProgress != nil {
+			// 注意：sendOnce 返回后 ctx 即取消，此处进度读取器不绑定 ctx
+			reader = newProgressReader(reader, expectedTotal(httpRes), nil, func(done, t int64) {
+				ro.onDownloadProgress(done, t)
+			})
+		}
+		res.resHeader = httpRes.Header
+		res.reqHeader = httpRes.Request.Header
+		res.reqPostData = truncatePostData(body)
+		res.resCookies = httpRes.Cookies()
+		res.resUrl = httpRes.Request.URL.String()
+		res.statusCode = httpRes.StatusCode
+		// 进度包装后的 reader 未实现 Close，统一用底层 Body 关闭
+		res.bodyStream = readCloserOf(reader, httpRes.Body)
+		res.bodyCloser = httpRes.Body
+		res.cancelFn = cancel // Close 时同时释放请求上下文
+		if ro.onResponse != nil {
+			ro.onResponse(httpRes)
+		}
+		sp.runOnResponseHooks(httpRes)
+		return
+	}
+
 	defer func() {
 		io.Copy(io.Discard, httpRes.Body)
 		httpRes.Body.Close()
@@ -320,6 +429,7 @@ func (sp *Spider) sendOnce(method, rawURL string, body []byte, bodyReader io.Rea
 	if ro.onResponse != nil {
 		ro.onResponse(httpRes)
 	}
+	sp.runOnResponseHooks(httpRes)
 
 	// 记录响应元数据
 	res.resHeader = httpRes.Header
@@ -408,6 +518,10 @@ func readResponseBody(httpRes *http.Response, ro *requestOptions, ctx context.Co
 		if n > 0 {
 			chunk := buf[:n]
 			dlCounter.Add(int64(n))
+			// 响应体大小上限保护（防异常服务器撑爆内存）
+			if ro.maxResponseSize > 0 && dlCounter.Load() > ro.maxResponseSize {
+				return collected, fmt.Errorf("响应体超过 OptMaxResponseSize 上限 %d 字节，已中断", ro.maxResponseSize)
+			}
 			if ro.cacheFullResponse {
 				collected = append(collected, chunk...)
 			}
@@ -445,6 +559,18 @@ func expectedTotal(httpRes *http.Response) int64 {
 		return httpRes.ContentLength
 	}
 	return -1
+}
+
+// readCloserOf 将读取器与底层 Close 组合为 ReadCloser。
+type combinedReadCloser struct {
+	io.Reader
+	closer io.Closer
+}
+
+func (c combinedReadCloser) Close() error { return c.closer.Close() }
+
+func readCloserOf(r io.Reader, closer io.Closer) io.ReadCloser {
+	return combinedReadCloser{Reader: r, closer: closer}
 }
 
 // isTextContentType 判断是否文本类响应（用于 OnContent 分块策略）。

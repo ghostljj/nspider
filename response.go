@@ -2,6 +2,7 @@ package nspider
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
 	"strings"
@@ -24,6 +25,11 @@ type Response struct {
 	statusCode  int            // 状态码
 	err         error          // 错误（nil 表示成功）
 	sp          *Spider        // 所属会话
+
+	bodyStream io.ReadCloser           // 流式响应体（OptStreamBody 模式下有效）
+	bodyCloser io.ReadCloser           // 底层响应体（Close 用）
+	cancelFn   context.CancelCauseFunc // 流式模式的请求上下文取消函数（Close 时调用）
+	closed     bool                    // 流式响应体是否已关闭
 }
 
 // GetErr 返回错误信息（nil 表示成功）。
@@ -52,6 +58,34 @@ func (res *Response) GetResUrl() string { return res.resUrl }
 
 // GetReqPostData 返回请求体内容（超 12KB 返回空串）。
 func (res *Response) GetReqPostData() string { return res.reqPostData }
+
+// BodyReader 返回流式响应体读取器（需配合 OptStreamBody(true) 使用）。
+//
+// 仅在流式模式下有效：返回解压后的读取器，读取完毕必须调用 Close()；
+// 普通模式下返回 nil（响应体已缓存，用 GetBytes/GetContent 获取）。
+// 此模式下 GetBytes/GetContent 返回空，下载进度回调仍可用。
+func (res *Response) BodyReader() io.ReadCloser {
+	if res.bodyStream == nil || res.closed {
+		return nil
+	}
+	return res.bodyStream
+}
+
+// Close 关闭流式响应体（OptStreamBody 模式下调用后 BodyReader 不再可用）。
+// 同时释放请求上下文与连接资源，务必在读取完毕后调用。
+func (res *Response) Close() error {
+	if res.closed {
+		return nil
+	}
+	res.closed = true
+	if res.cancelFn != nil {
+		res.cancelFn(nil)
+	}
+	if res.bodyCloser == nil {
+		return nil
+	}
+	return res.bodyCloser.Close()
+}
 
 // GetContent 获取响应体文本（自动/手动编码转换）。
 //
@@ -119,26 +153,4 @@ func (res *Response) resolveEncoding(body []byte, contentType string) encoding.E
 	// 自动检测
 	e, _, _ := charset.DetermineEncoding(body, contentType)
 	return e
-}
-
-// PrintInfo 打印响应调试信息（状态码、URL、请求/响应头、Cookie）。
-func (res *Response) PrintInfo() {
-	println("== nspider Response ==")
-	println("StatusCode:", itoa(res.statusCode))
-	println("ReqUrl:", res.reqUrl)
-	println("ResUrl:", res.resUrl)
-	println("ResHeader:")
-	if res.resHeader != nil {
-		for k, vs := range res.resHeader {
-			for _, v := range vs {
-				println("  " + k + ": " + v)
-			}
-		}
-	}
-	println("ResCookies:")
-	for _, c := range res.resCookies {
-		if c != nil {
-			println("  " + c.Name + "=" + c.Value)
-		}
-	}
 }
