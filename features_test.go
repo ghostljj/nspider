@@ -427,3 +427,36 @@ func TestParseRetryAfterUnit(t *testing.T) {
 		t.Fatalf("HTTP 日期解析错误: %s", d)
 	}
 }
+
+// TestTLSFileError 证书文件加载失败返回错误且不 panic、不破坏会话配置。
+func TestTLSFileError(t *testing.T) {
+	if _, err := LoadCAFile("not-exist.ca"); err == nil {
+		t.Fatal("LoadCAFile 不存在的文件应返回错误")
+	}
+	sp := New()
+	if err := sp.SetTLSClientFile("not-exist.ca"); err == nil {
+		t.Fatal("SetTLSClientFile 不存在的文件应返回错误")
+	}
+	if err := sp.SetmTLSClientFile("no.crt", "no.key", "no.ca"); err == nil {
+		t.Fatal("SetmTLSClientFile 不存在的文件应返回错误")
+	}
+	if err := sp.SetmTLSClient([]byte("bad"), []byte("bad"), nil); err == nil {
+		t.Fatal("SetmTLSClient 非法证书对应返回错误")
+	}
+	// 失败后会话 TLS 配置未被污染（可正常请求）
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte("ok"))
+	})
+	if res := sp.Get(srv.URL); res.GetErr() != nil {
+		t.Fatalf("失败配置不应影响后续请求: %v", res.GetErr())
+	}
+}
+
+// TestGetCookiesSorted GetCookies 输出确定性（按名称排序）。
+func TestGetCookiesSorted(t *testing.T) {
+	sp := New()
+	sp.SetCookies("https://example.com/path", "zebra=1; apple=2; mango=3")
+	if got := sp.GetCookies("https://example.com/path"); got != "apple=2;mango=3;zebra=1;" {
+		t.Fatalf("Cookie 输出应按名称排序: %q", got)
+	}
+}

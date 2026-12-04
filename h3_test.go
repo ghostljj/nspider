@@ -23,11 +23,17 @@ func TestH3ModeSemantics(t *testing.T) {
 	if ro.h3Mode != H3Force || !ro.http3 {
 		t.Fatalf("SetHTTP3(true) 应为 Force: mode=%d force=%v", ro.h3Mode, ro.http3)
 	}
-	// SetHTTP3(false) 保持 Auto（兼容旧语义：false 不等于禁用自动升级）
+	// SetHTTP3(false) = Off（与 OptHTTP3(false) 对称；恢复 Auto 用 SetHTTP3Mode(H3Auto)）
 	sp.SetHTTP3(false)
 	ro = newRequestOptions(sp)
-	if ro.h3Mode != H3Auto {
-		t.Fatalf("SetHTTP3(false) 应保持 H3Auto: mode=%d", ro.h3Mode)
+	if ro.h3Mode != H3Off {
+		t.Fatalf("SetHTTP3(false) 应为 H3Off: mode=%d", ro.h3Mode)
+	}
+	// 恢复 Auto
+	sp.SetHTTP3Mode(H3Auto)
+	ro = newRequestOptions(sp)
+	if ro.h3Mode != H3Auto || ro.http3 {
+		t.Fatalf("SetHTTP3Mode(H3Auto) 未生效: mode=%d force=%v", ro.h3Mode, ro.http3)
 	}
 	// 显式 Off
 	sp.SetHTTP3Mode(H3Off)

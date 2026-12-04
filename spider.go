@@ -226,42 +226,47 @@ func (sp *Spider) SetTLSClient(serverCA []byte) {
 }
 
 // SetTLSClientFile 单向 TLS：从文件加载 CA 证书链校验服务器。
-func (sp *Spider) SetTLSClientFile(serverCAFile string) {
+// 文件读取失败返回错误且不修改会话 TLS 配置。
+func (sp *Spider) SetTLSClientFile(serverCAFile string) error {
 	data, err := os.ReadFile(serverCAFile)
 	if err != nil {
-		panic("nspider: 读取 CA 文件失败: " + err.Error())
+		return fmt.Errorf("nspider: 读取 CA 文件失败: %w", err)
 	}
 	sp.SetTLSClient(data)
+	return nil
 }
 
 // SetmTLSClient 双向 mTLS：客户端证书 + 服务器 CA 证书链（bytes 形式）。
-func (sp *Spider) SetmTLSClient(clientCert, clientKey, serverCA []byte) {
+// 证书/私钥解析失败返回错误且不修改会话 TLS 配置。
+func (sp *Spider) SetmTLSClient(clientCert, clientKey, serverCA []byte) error {
 	pair, err := tls.X509KeyPair(clientCert, clientKey)
 	if err != nil {
-		panic("nspider: 加载客户端证书失败: " + err.Error())
+		return fmt.Errorf("nspider: 加载客户端证书失败: %w", err)
 	}
 	sp.tlsConfig = &tls.Config{
 		RootCAs:      LoadCA(serverCA),
 		Certificates: []tls.Certificate{pair},
 	}
 	sp.verify = true
+	return nil
 }
 
 // SetmTLSClientFile 双向 mTLS：从文件加载客户端证书/私钥与服务器 CA。
-func (sp *Spider) SetmTLSClientFile(clientCertFile, clientKeyFile, serverCAFile string) {
+// 任一文件读取失败返回错误且不修改会话 TLS 配置。
+func (sp *Spider) SetmTLSClientFile(clientCertFile, clientKeyFile, serverCAFile string) error {
 	cert, err := os.ReadFile(clientCertFile)
 	if err != nil {
-		panic("nspider: 读取客户端证书失败: " + err.Error())
+		return fmt.Errorf("nspider: 读取客户端证书失败: %w", err)
 	}
 	key, err := os.ReadFile(clientKeyFile)
 	if err != nil {
-		panic("nspider: 读取客户端私钥失败: " + err.Error())
+		return fmt.Errorf("nspider: 读取客户端私钥失败: %w", err)
 	}
 	ca, err := os.ReadFile(serverCAFile)
 	if err != nil {
-		panic("nspider: 读取 CA 文件失败: " + err.Error())
+		return fmt.Errorf("nspider: 读取 CA 文件失败: %w", err)
 	}
-	sp.SetmTLSClient(cert, key, ca)
+	return sp.SetmTLSClient(cert, key, ca)
 }
 
 // ————————————————————————————— 浏览器指纹 —————————————————————————————
@@ -288,8 +293,8 @@ func (sp *Spider) SetOS(kind OSKind) {
 	}
 }
 
-// SetHTTP3 启用/关闭 HTTP/3 (QUIC)。
-// true 等价于 SetHTTP3Mode(H3Force)；false 保持默认的 H3Auto（Alt-Svc 自动升级）。
+// SetHTTP3 启用/关闭 HTTP/3 (QUIC)，与 OptHTTP3 语义对称：true→Force，false→Off（完全禁用）。
+// 三态控制（含默认的 Alt-Svc 自动升级 H3Auto）请使用 SetHTTP3Mode。
 // 注意：HTTP/3 走 UDP，不支持代理与本地 IP 绑定；服务器不支持时由内部栈回退。
 func (sp *Spider) SetHTTP3(enable bool) {
 	if enable {
@@ -298,7 +303,7 @@ func (sp *Spider) SetHTTP3(enable bool) {
 		return
 	}
 	sp.http3 = false
-	sp.h3Mode = H3Auto
+	sp.h3Mode = H3Off
 }
 
 // H3Mode HTTP/3 升级策略。
@@ -478,7 +483,7 @@ func (sp *Spider) runOnResponseHooks(resp *http.Response) {
 // ————————————————————————————— 限速与并发控制 —————————————————————————————
 
 // SetRateLimit 设置会话级 QPS 限速（每秒请求数）；qps<=0 取消限速。
-// 每个请求发出前等待令牌，超贵的请求在限速窗口内排队。
+// 每个请求发出前等待令牌，超出的请求在限速窗口内排队。
 func (sp *Spider) SetRateLimit(qps float64) {
 	if qps <= 0 {
 		sp.limiter = nil

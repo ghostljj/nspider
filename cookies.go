@@ -5,6 +5,7 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -39,20 +40,31 @@ func (sp *Spider) SetCookiesToUrl(strUrlOld, strUrlNew string) {
 	sp.SetCookies(strUrlNew, sp.GetCookies(strUrlOld))
 }
 
-// GetCookies 获取当前 URL 的 Cookie 字符串，格式 "k1=v1;k2=v2;"。
-func (sp *Spider) GetCookies(strUrl string) string {
-	m := sp.GetCookiesMap(strUrl)
+// cookieStringFromMap 将 Cookie map 序列化为 "k1=v1;k2=v2;" 字符串。
+// 按 Cookie 名排序，保证同一组 Cookie 输出稳定可复现；
+// 尾部分号保留（parseCookieString 解析空段自动跳过，可直接回填 SetCookies）。
+func cookieStringFromMap(m map[string]string) string {
+	keys := make([]string, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
 	var sb strings.Builder
-	for k, v := range m {
+	for _, k := range keys {
 		sb.WriteString(k)
 		sb.WriteString("=")
-		sb.WriteString(v)
+		sb.WriteString(m[k])
 		sb.WriteString(";")
 	}
 	return sb.String()
 }
 
-// GetCookiesAll 获取当前 URL 与其根域合并后的 Cookie 字符串。
+// GetCookies 获取当前 URL 的 Cookie 字符串，格式 "k1=v1;k2=v2;"（按名称排序）。
+func (sp *Spider) GetCookies(strUrl string) string {
+	return cookieStringFromMap(sp.GetCookiesMap(strUrl))
+}
+
+// GetCookiesAll 获取当前 URL 与其根域合并后的 Cookie 字符串（按名称排序）。
 func (sp *Spider) GetCookiesAll(strUrl string) string {
 	uri, err := url.Parse(strUrl)
 	if err != nil || uri == nil {
@@ -64,14 +76,7 @@ func (sp *Spider) GetCookiesAll(strUrl string) string {
 			m[k] = v
 		}
 	}
-	var sb strings.Builder
-	for k, v := range m {
-		sb.WriteString(k)
-		sb.WriteString("=")
-		sb.WriteString(v)
-		sb.WriteString(";")
-	}
-	return sb.String()
+	return cookieStringFromMap(m)
 }
 
 // GetCookiesMap 获取当前 URL 的 Cookie（map 形式）。

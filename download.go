@@ -106,16 +106,27 @@ func downloadFile(sp *Spider, strUrl, savePath string, ro *requestOptions) *Down
 		}
 	}
 
-	// 发送（带重试）
+	// 发送（带重试：网络错误或 5xx/429；尊重 Retry-After，与 send.go 一致）
 	var httpRes *http.Response
+	var retryDelay time.Duration
 	maxTry := 1 + ro.retryMax
 	for attempt := 0; attempt < maxTry; attempt++ {
 		if attempt > 0 {
-			time.Sleep(ro.retryWait)
+			debugf(sp, "download retry attempt=%d url=%s delay=%s", attempt, strUrl, retryDelay)
+			time.Sleep(retryDelay)
 		}
 		httpRes, err = client.Do(req)
 		if err == nil && httpRes.StatusCode < 500 {
 			break
+		}
+		// 计算下次重试间隔：尊重 Retry-After 头（上限 5 分钟）
+		retryDelay = ro.retryWait
+		if err == nil && httpRes != nil && ro.honorRetryAfter {
+			if ra := httpRes.Header.Get("Retry-After"); ra != "" {
+				if d := parseRetryAfter(ra, time.Now()); d > retryDelay && d <= 5*time.Minute {
+					retryDelay = d
+				}
+			}
 		}
 		if httpRes != nil {
 			httpRes.Body.Close()

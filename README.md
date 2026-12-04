@@ -18,10 +18,10 @@ go get -u github.com/ghostljj/nspider
 - **浏览器指纹模拟**（基于 enetx/surf v1.0.256，当前最新）：uTLS JA3/JA4 TLS 指纹、HTTP/2 SETTINGS 指纹、HTTP/3 QUIC/QPACK 指纹、头顺序、Client Hints，Chrome 158 / Firefox 160 / Safari 26.3 / iOS / Android 全平台档位
 - **代理**：HTTP(S)、SOCKS5（含认证，`socks5://user:pass@host:port`）、环境变量自动代理、本地 IP 绑定
 - **TLS**：强制 TLS 1.3、单向 TLS（CA）、双向 mTLS 客户端证书
-- **HTTP/3 (QUIC)** 支持
+- **HTTP/3 (QUIC)** 三态模式：Off / Auto（Alt-Svc 自动升级，`ma=` 有效期）/ Force（强制 QUIC）+ 构建钩子预留口
 - **失败重试**：网络错误 / 5xx 自动重试 + 退避
-- **编码自动检测**：GBK / GB18030 / Big5 / UTF-16 自动转码（基于 golang.org/x/text，替代老旧 mahonia）
-- **并发友好**：按请求回调（替代共享 channel，修复旧库并发竞态）、请求级 context、会话级一键取消
+- **编码自动检测**：GBK / GB18030 / Big5 / UTF-16 自动转码（基于 golang.org/x/text）
+- **并发友好**：按请求 Option 回调（天然并发安全）、请求级 context、会话级一键取消
 - **工程化能力**：响应体大小上限防 OOM、连接池调优、会话级 OnRequest/OnResponse 钩子、流式响应体、QPS 限速、并发上限、代理池轮换、Cookie 持久化（断点续爬）、会话克隆、公共后缀 Cookie 防护
 - **进阶协议**：WebSocket 拨号（复用代理/TLS 配置）、DNS over TLS 预设（指纹模式）、Alt-Svc 自动升级 HTTP/3、Windows 系统代理（注册表静态代理）
 
@@ -55,6 +55,35 @@ func main() {
 	fmt.Println("Cookies:", sp.GetCookies("http://2022.ip138.com"))
 }
 ```
+
+## 自定义请求头
+
+四个层级，优先级从低到高，逐层覆盖：
+
+```go
+sp := ns.New()
+
+// 1. 会话级默认头：本会话每次请求都携带
+sp.SetDefaultHeader(map[string]string{"X-App": "collector"})
+
+// 2. 请求级追加：同名头多个值（先删后逐个 Add），适合多值场景
+sp.Get(url, ns.OptHeaderAdds(map[string][]string{"Set-Token": {"a", "b"}}))
+
+// 3. 请求级单项便捷写法
+sp.Get(url, ns.OptReferer("https://www.google.com"), ns.OptUserAgent("custom-ua"))
+
+// 4. 请求级覆盖：最后应用，优先级最高
+res := sp.Get(url, ns.OptHeader(map[string]string{
+	"Authorization": "Bearer xxx",
+	"X-Trace-Id":    "abc123",
+}))
+
+// 万能钩子：任意修改请求头（含指纹模式；需 import "net/http"）
+sp.OnRequest(func(req *http.Request) { req.Header.Set("X-Hook", "injected") })
+```
+
+- 指纹模式下 `User-Agent` 由档位接管（`SetUserAgent`/`OptUserAgent` 被忽略），保持 UA 与 TLS 指纹一致；其他自定义头不受影响，并参与 Header-Order 排序。
+- 指纹模式代理失败回退标准传输层时，`Header-Order:` 魔法头自动剔除，普通自定义头原样保留。
 
 ## 浏览器指纹
 
@@ -121,8 +150,8 @@ sp.SetLocalIP("192.168.1.100")                          // 出站绑定本地 IP
 
 ```go
 sp.SetTLS13(true)                                   // 强制最低 TLS 1.3
-sp.SetTLSClientFile("server.ca")                    // 单向 TLS（CA 校验）
-sp.SetmTLSClientFile("client.crt", "client.key", "server.ca") // 双向 mTLS
+err := sp.SetTLSClientFile("server.ca")             // 单向 TLS（CA 校验），文件读取失败返回错误
+err = sp.SetmTLSClientFile("client.crt", "client.key", "server.ca") // 双向 mTLS
 sp.SetVerify(true)                                  // 标准证书校验（默认跳过）
 ```
 
@@ -261,7 +290,7 @@ res := sp.Get(url,
 ```go
 // H3Mode：Off（完全禁用） / Auto（默认，Alt-Svc 宣告后自动升级，失败回退） / Force（强制 H3）
 sp.SetHTTP3Mode(ns.H3Auto)   // 显式三态设置
-sp.SetHTTP3(true)            // 兼容开关：true→Force，false→回到 Auto；彻底禁用请用 SetHTTP3Mode(ns.H3Off)
+sp.SetHTTP3(true)            // 兼容开关：true→Force，false→Off（与 OptHTTP3 语义对称）；恢复自动升级用 SetHTTP3Mode(ns.H3Auto)
 sp.SetHTTP3(false)
 
 // 请求级覆盖
@@ -289,14 +318,31 @@ cfg, _ := sp.EnableMachineFingerprint("machine_config/fingerprint.json")
 fmt.Println("本机特征:", cfg.FullVersion, cfg.ScreenWidth, cfg.DNT)
 ```
 
-## 取消分组 / TcpDelay / 日志注入 / 调试打印
+## 取消分组（按任务批量取消）
+
+一个采集任务开 N 个 goroutine 并发抓取，任务被中止/超时时，一次调用即可取消该任务所有在途请求——
+无需自己给每个请求传递和跟踪 context。请求通过 `OptCancelGroup("任务名")` 归组；
+组内最后一个请求结束后组自动清理，取消后用同名发起新请求不受影响。被取消的请求 `GetErr()` 返回 `context.Canceled`。
 
 ```go
-// 命名分组：一次取消一组并发请求（组内最后一个请求结束后自动清理）
-res := sp.Get(url, ns.OptCancelGroup("job1"))
-sp.CancelGroup("job1")   // 取消整组
-sp.CancelGroupAll()      // 取消所有组
+sp := ns.New()
+for i := 0; i < 100; i++ { // 一个任务 100 个并发请求，同属 job1
+	go func() {
+		res := sp.Get(url, ns.OptCancelGroup("job1"), ns.OptTimeout(30*time.Second))
+		if res.GetErr() != nil {
+			// context.Canceled：任务被中止
+		}
+	}()
+}
 
+// 任意时刻中止整个任务：
+sp.CancelGroup("job1") // 取消 job1 所有在途请求
+sp.CancelGroupAll()    // 或取消所有分组
+```
+
+## TcpDelay / 日志注入 / 调试打印
+
+```go
 sp.Get(url, ns.OptTcpDelay(100*time.Millisecond)) // 连接后注入延迟（限速/调试）
 
 sp.SetLogger(log.New(logFile, "nspider ", log.LstdFlags)) // 调试日志接入自有日志系统
@@ -307,18 +353,53 @@ res.PrintResSetCookie()  // Set-Cookie 列表
 res.PrintCookies(url)    // CookieJar 内容
 ```
 
-## 与 gspider 的差异（重写要点）
+## API 一览
 
-| 旧 gspider | 新 nspider |
-|---|---|
-| 共享 channel 回调（并发请求互相覆盖、竞态） | 按请求 Option 回调，天然并发安全 |
-| 超时参数为 int64 秒 | 统一 `time.Duration` |
-| `mahonia` 编码转换（长期不维护） | `golang.org/x/text` + charset 自动检测 |
-| 默认强制短连接 | 默认 Keep-Alive 长连接（`SetCloseConn(true)` 可改） |
-| 上传进度仅支持内存 body | multipart 精确长度 + 任意 `io.Reader` 流式上传 |
-| 下载驻留内存 | 流式落盘 + 断点续传 |
-| 无重试 | `OptRetry` 网络错误/5xx 自动重试 |
-| Cookie 只能字符串读 | 字符串 / map / EditThisCookie JSON 双向导入导出 |
+请求方法（均支持 `opts ...Option`，返回 `*Response`）：
+
+```go
+sp.Get(url)                          // GET
+sp.GetJson(url)                      // GET + Accept: application/json
+sp.Post(url, "a=1&b=2")              // POST 原始字符串
+sp.PostForm(url, map[string]string{"a": "1"}) // POST 表单
+sp.PostJson(url, `{"a":1}`)          // POST JSON
+sp.PostBytes(url, data)              // POST 二进制
+sp.Put / sp.PutJson                  // PUT
+sp.Patch / sp.PatchJson              // PATCH
+sp.Delete / sp.DeleteJson            // DELETE
+sp.Head(url)                         // HEAD
+sp.Options(url)                      // OPTIONS
+sp.Do("PROPFIND", url, data)         // 任意方法
+sp.Send("PUT", url, reader, size)    // 流式发送任意 io.Reader（size 未知传 -1，分块传输）
+sp.GetBase64Image(imgURL)            // 图片内容 Base64 字符串
+sp.GetBase64ImageSrc(imgURL)         // 可直接用于 img src 的 Data URI（data:<Content-Type>;base64,xxx）
+sp.DownloadFile(url, savePath, ...)  // 流式下载（进度/断点续传）
+sp.UploadFile(url, "file", path, extra, ...) // multipart 上传（进度）
+```
+
+Response 取值方法：
+
+```go
+res.GetErr()          // 错误（nil 表示成功；分组取消返回 context.Canceled）
+res.GetStatusCode()   // HTTP 状态码
+res.GetContent()      // 响应体文本（自动编码转换）
+res.GetBytes()        // 响应体原始字节
+res.GetResHeader()    // 响应头 http.Header
+res.GetReqHeader()    // 实际发出的请求头（调试用）
+res.GetResCookies()   // 本次响应的 Set-Cookie
+res.GetReqUrl()       // 请求 URL
+res.GetResUrl()       // 最终响应 URL（跟随重定向后）
+res.GetReqPostData()  // 请求体（记录用，超 12KB 截断）
+res.BodyReader()      // 流式模式下的响应体 Reader（配合 OptStreamBody）
+```
+
+Cookie 读取的更多形式：
+
+```go
+sp.GetCookies(url)       // "k1=v1;k2=v2;"（按名称排序，输出稳定可复现）
+sp.GetCookiesAll(url)    // 含根域 Cookie
+sp.GetCookiesMap(url)    // map[string]string
+```
 
 ## 注意事项
 

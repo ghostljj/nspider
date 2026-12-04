@@ -166,7 +166,7 @@ func (sp *Spider) LoadCookies(file string) error {
 	}
 	now := time.Now()
 	for _, e := range entries {
-		if e.Name == "" || !e.Expires.IsZero() && !e.Expires.After(now) {
+		if e.Name == "" || (!e.Expires.IsZero() && !e.Expires.After(now)) {
 			continue // 空条目或已过期
 		}
 		u, err := url.Parse(e.URL)

@@ -219,7 +219,7 @@ func (sp *Spider) sendOnce(method, rawURL string, body []byte, bodyReader io.Rea
 	// HTTP/3 升级判定（仅指纹模式）：
 	//   Force（OptHTTP3(true) / SetHTTP3(true) / OptHTTP3Mode(H3Force)）→ 直接强制
 	//   Auto（默认）→ 服务器 Alt-Svc 宣告且未过期时自动升级，失败自动回退
-	//   Off（OptHTTP3(false) / OptHTTP3Mode(H3Off)）→ 完全禁用
+	//   Off（OptHTTP3(false) / SetHTTP3(false) / OptHTTP3Mode(H3Off)）→ 完全禁用
 	roCopy := *ro
 	h3Used := false
 	if isSurfMode(sp) {
