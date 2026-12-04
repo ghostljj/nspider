@@ -1,0 +1,142 @@
+package nspider
+
+import (
+	"context"
+	"crypto/tls"
+	"fmt"
+	"net"
+	"net/http"
+	"net/url"
+	"strings"
+
+	"golang.org/x/net/proxy"
+)
+
+// buildTransport 构建标准模式的 *http.Transport（非指纹模式）。
+// 汇总代理（HTTP/SOCKS5/环境变量）、本地 IP 绑定、全部超时与 TLS 配置。
+func buildTransport(sp *Spider, ro *requestOptions) *http.Transport {
+	ts := &http.Transport{
+		ForceAttemptHTTP2:     true,
+		TLSHandshakeTimeout:   ro.tlsHandshakeTimeout,
+		ResponseHeaderTimeout: ro.responseHeaderTimeout,
+		ExpectContinueTimeout: ro.expectContinueTimeout,
+		IdleConnTimeout:       ro.idleConnTimeout,
+	}
+
+	// TLS 配置：优先自定义证书；其次按 verify 决定是否跳过校验
+	tlsCfg := &tls.Config{InsecureSkipVerify: !sp.verify}
+	if sp.tlsConfig != nil {
+		cfg := sp.tlsConfig.Clone()
+		cfg.InsecureSkipVerify = !sp.verify
+		tlsCfg = cfg
+	}
+	if sp.tls13Only {
+		tlsCfg.MinVersion = tls.VersionTLS13
+	}
+	ts.TLSClientConfig = tlsCfg
+
+	// 代理：显式地址优先，其次环境变量
+	if sp.proxyURL != "" {
+		if u, err := url.Parse(strings.TrimSpace(sp.proxyURL)); err == nil && u != nil {
+			switch strings.ToLower(u.Scheme) {
+			case "http", "https":
+				ts.Proxy = http.ProxyURL(u)
+			case "socks5", "socks5h":
+				// 传入带本地 IP 绑定的拨号器：LocalIP 同时对 HTTP 代理与 SOCKS5 代理生效
+				// （绑定的都是「本机 → 代理服务器」这条 TCP 连接）
+				ts.DialContext = socks5DialContext(u, newDialer(sp, ro))
+			}
+		}
+	} else if sp.proxyAuto {
+		ts.Proxy = http.ProxyFromEnvironment
+	}
+
+	// 未设置 SOCKS5 代理时使用普通拨号器（含本地 IP 绑定）
+	if ts.DialContext == nil {
+		dialer := newDialer(sp, ro)
+		ts.DialContext = dialer.DialContext
+	}
+	return ts
+}
+
+// newDialer 构建带本地 IP 绑定与超时的拨号器。
+func newDialer(sp *Spider, ro *requestOptions) *net.Dialer {
+	d := &net.Dialer{
+		Timeout:   ro.dialTimeout,
+		KeepAlive: ro.keepAliveInterval,
+	}
+	if sp.localIP != "" {
+		if addr := resolveLocalAddr(sp.localIP); addr != nil {
+			d.LocalAddr = addr
+		}
+	}
+	return d
+}
+
+// socks5DialContext 构建经 SOCKS5 代理的拨号函数（支持 user:pass 认证与 ctx 取消）。
+// base 为底层拨号器（可带本地 IP 绑定），SOCKS5 握手所用的 TCP 连接由它建立。
+func socks5DialContext(u *url.URL, base *net.Dialer) func(ctx context.Context, network, addr string) (net.Conn, error) {
+	var auth *proxy.Auth
+	if u.User != nil {
+		pass, _ := u.User.Password()
+		auth = &proxy.Auth{User: u.User.Username(), Password: pass}
+	}
+	host := u.Host
+	if host == "" {
+		host = u.Path // 兼容省略 // 的写法
+	}
+	return func(ctx context.Context, network, addr string) (net.Conn, error) {
+		d, err := proxy.SOCKS5(network, host, auth, base)
+		if err != nil {
+			return nil, err
+		}
+		if cd, ok := d.(proxy.ContextDialer); ok {
+			return cd.DialContext(ctx, network, addr)
+		}
+		return d.Dial(network, addr)
+	}
+}
+
+// resolveLocalAddr 将 IP/域名解析为可绑定的本地 TCP 地址，失败返回 nil。
+func resolveLocalAddr(ipOrHost string) *net.TCPAddr {
+	if ip := net.ParseIP(ipOrHost); ip != nil {
+		return &net.TCPAddr{IP: ip, Port: 0}
+	}
+	if addr, err := net.ResolveIPAddr("ip4", ipOrHost); err == nil {
+		return &net.TCPAddr{IP: addr.IP, Port: 0}
+	}
+	if addr, err := net.ResolveIPAddr("ip6", ipOrHost); err == nil {
+		return &net.TCPAddr{IP: addr.IP, Port: 0}
+	}
+	return nil
+}
+
+// buildClient 组装本次请求使用的 *http.Client（标准模式）。
+func buildClient(sp *Spider, ro *requestOptions) *http.Client {
+	client := &http.Client{
+		Transport: buildTransport(sp, ro),
+		Jar:       sp.cookieJar,
+	}
+	if ro.overallTimeout > 0 {
+		client.Timeout = ro.overallTimeout
+	}
+	if ro.redirectCount > 0 {
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			if len(via) >= ro.redirectCount {
+				return http.ErrUseLastResponse // 达到上限则返回最后一次响应
+			}
+			return nil
+		}
+	}
+	return client
+}
+
+// isSurfMode 判断当前是否启用浏览器指纹模式。
+func isSurfMode(sp *Spider) bool { return sp.fingerprint != BrowserDisabled }
+
+// debugf 输出调试日志（仅 SetDebug(true) 时）。
+func debugf(sp *Spider, format string, args ...interface{}) {
+	if sp.debug {
+		fmt.Printf("[nspider-debug] "+format+"\n", args...)
+	}
+}
