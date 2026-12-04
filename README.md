@@ -401,6 +401,23 @@ sp.GetCookiesAll(url)    // 含根域 Cookie
 sp.GetCookiesMap(url)    // map[string]string
 ```
 
+## 版本与发布
+
+Go 模块的版本号就是 git tag（语义化版本），代码内嵌版本可用 `nspider.Version` 读取。
+
+```sh
+# 发新版本：自动更新 version.go → 提交 → 打 tag（本地操作）
+./scripts/release.sh v1.2.3   # v 前缀可省略
+
+# 确认后推送到远程
+git push origin main --tags
+```
+
+- 用户锁定版本：`go get github.com/ghostljj/nspider@v1.2.3`
+- 查看全部版本：`go list -m -versions github.com/ghostljj/nspider`
+- 版本号规则（配合 Conventional Commits）：`fix:` → patch +1，`feat:` → minor +1，破坏性变更 → major +1
+- 主版本 ≥2 时模块路径须加后缀：go.mod 改为 `github.com/ghostljj/nspider/v2`，导入方同步更新
+
 ## 注意事项
 
 1. HTTP/3 走 UDP：不支持代理与本地 IP 绑定；服务器不支持时由内部栈回退 HTTP/2。
