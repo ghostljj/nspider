@@ -75,10 +75,14 @@ func downloadFile(sp *Spider, strUrl, savePath string, ro *requestOptions) *Down
 	}
 	client.Jar = sp.cookieJar
 
-	// 上下文
+	// 上下文：外部 ctx / 分组 ctx / 会话 ctx → 派生可取消 ctx（与 send.go 一致）
 	parent := ro.ctx
 	if parent == nil {
 		parent = sp.baseCtx
+	}
+	if ro.cancelGroup != "" {
+		parent = sp.joinGroup(ro.cancelGroup, parent)
+		defer sp.leaveGroup(ro.cancelGroup)
 	}
 	ctx, cancel := context.WithCancelCause(parent)
 	defer cancel(nil)

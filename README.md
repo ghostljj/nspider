@@ -169,6 +169,28 @@ if dr.Err != nil {
 }
 ```
 
+### 并发下载与"暂停/恢复"
+
+```go
+sp := ns.New()
+sp.SetMaxConcurrent(4) // 会话级并发上限（也可用 SetRateLimit 限 QPS）
+for _, u := range urls {
+	go func(u, save string) {
+		dr := sp.DownloadFile(u, save,
+			ns.OptCancelGroup("dl"), // 归组，可一键暂停
+			ns.OptResume(true),      // 便于恢复
+		)
+		_ = dr.Err
+	}(u, save)
+}
+sp.CancelGroup("dl") // "暂停"：中止全部，已下载字节保留在磁盘
+// "恢复"：重新调用并带 OptResume(true)，从断点继续
+```
+
+- 下载与上传共享会话级限速/并发控制、分组取消、代理池轮换。
+- HTTP 没有"暂停"语义：**暂停 = 取消**（`OptCancelGroup`/`OptContext`），部分文件保留在磁盘（`dr.Saved` 为已落盘字节数）；**恢复 = 再次调用 `DownloadFile` 带 `OptResume(true)`**（服务器需支持 Range）。
+- 上传不支持断点续传（HTTP 无标准上传续传协议），取消后需重传整个文件。
+
 ## 上传（multipart 进度 / 流式）
 
 ```go

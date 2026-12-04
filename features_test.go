@@ -508,6 +508,71 @@ func TestConcurrentUpload(t *testing.T) {
 	}
 }
 
+// TestDownloadGroupCancelPauseResume 分组取消下载（等效"暂停"）→ 断点续传恢复。
+func TestDownloadGroupCancelPauseResume(t *testing.T) {
+	full := bytes.Repeat([]byte("A"), 256*1024)
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+			var start int64
+			_, _ = fmt.Sscanf(rng, "bytes=%d-", &start)
+			w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", start, len(full)-1, len(full)))
+			w.WriteHeader(http.StatusPartialContent)
+			_, _ = w.Write(full[start:])
+			return
+		}
+		// 慢速分块输出，保证取消落在传输中途
+		flusher := w.(http.Flusher)
+		for i := 0; i < len(full); i += 4096 {
+			end := min(i+4096, len(full))
+			_, _ = w.Write(full[i:end])
+			flusher.Flush()
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
+
+	tmp := t.TempDir()
+	savePath := filepath.Join(tmp, "big.bin")
+	sp := New()
+
+	var wg sync.WaitGroup
+	var dr *DownloadResult
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		dr = sp.DownloadFile(srv.URL, savePath, OptCancelGroup("dl"))
+	}()
+	time.Sleep(100 * time.Millisecond)
+	sp.CancelGroup("dl") // 等效"暂停"
+	wg.Wait()
+
+	if dr == nil || dr.Err == nil {
+		t.Fatal("取消后下载应报错")
+	}
+	fi, err := os.Stat(savePath)
+	if err != nil || fi.Size() == 0 {
+		t.Fatalf("取消后应保留部分文件: %v size=%d", err, dr.Saved)
+	}
+	if fi.Size() != dr.Saved {
+		t.Fatalf("落盘大小与报告不一致: file=%d saved=%d", fi.Size(), dr.Saved)
+	}
+	if dr.Saved >= int64(len(full)) {
+		t.Fatal("取消应发生在传输中途")
+	}
+
+	// 恢复：断点续传补齐剩余部分
+	dr2 := sp.DownloadFile(srv.URL, savePath, OptResume(true))
+	if dr2.Err != nil {
+		t.Fatalf("续传出错: %v", dr2.Err)
+	}
+	if !dr2.Resumed {
+		t.Error("未发生续传")
+	}
+	got, _ := os.ReadFile(savePath)
+	if !bytes.Equal(got, full) {
+		t.Fatalf("续传后内容不完整: %d/%d", len(got), len(full))
+	}
+}
+
 // TestStreamUploadNoRetry 流式请求体不可重试：即使设置 OptRetry 也只发送一次。
 func TestStreamUploadNoRetry(t *testing.T) {
 	var attempts atomic.Int32
