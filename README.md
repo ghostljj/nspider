@@ -400,31 +400,90 @@ res.PrintResSetCookie()  // Set-Cookie 列表
 res.PrintCookies(url)    // CookieJar 内容
 ```
 
-## API 一览
+## API 一览（完整参考）
 
-请求方法（均支持 `opts ...Option`，返回 `*Response`）：
+### 会话创建与取消控制
+
+| 方法 | 说明 |
+|---|---|
+| `ns.New()` | 创建会话（推荐入口） |
+| `ns.Session()` | 等价于 `New` |
+| `ns.SessionWithContext(ctx)` | 会话绑定外部 ctx，ctx 取消即全部取消 |
+| `sp.CancelAll()` | 取消会话内所有在途请求 |
+| `sp.CancelGroup(name)` | 取消指定分组（配合 `OptCancelGroup`） |
+| `sp.CancelGroupAll()` | 取消所有分组 |
+| `sp.Clone()` | 克隆全部配置，全新 Cookie/限速状态 |
+
+### 请求方法（均支持 `opts ...Option`，返回 `*Response`）
 
 ```go
 sp.Get(url)                          // GET
 sp.GetJson(url)                      // GET + Accept: application/json
-sp.Post(url, "a=1&b=2")              // POST 原始字符串
-sp.PostForm(url, map[string]string{"a": "1"}) // POST 表单
+sp.Post(url, "a=1&b=2")              // POST 原始字符串（表单编码）
+sp.PostForm(url, map[string]string{"a": "1"}) // POST 表单（自动 URL 编码）
 sp.PostJson(url, `{"a":1}`)          // POST JSON
-sp.PostBytes(url, data)              // POST 二进制
+sp.PostBytes(url, data)              // POST 二进制（Content-Type 自定义）
 sp.Put / sp.PutJson                  // PUT
 sp.Patch / sp.PatchJson              // PATCH
 sp.Delete / sp.DeleteJson            // DELETE
-sp.Head(url)                         // HEAD
+sp.Head(url)                         // HEAD（轻量探针）
 sp.Options(url)                      // OPTIONS
-sp.Do("PROPFIND", url, data)         // 任意方法
+sp.Do("PROPFIND", url, data)         // 任意 HTTP 方法
 sp.Send("PUT", url, reader, size)    // 流式发送任意 io.Reader（size 未知传 -1，分块传输）
 sp.GetBase64Image(imgURL)            // 图片内容 Base64 字符串
 sp.GetBase64ImageSrc(imgURL)         // 可直接用于 img src 的 Data URI（data:<Content-Type>;base64,xxx）
-sp.DownloadFile(url, savePath, ...)  // 流式下载（进度/断点续传）
+sp.DownloadFile(url, savePath, ...)  // 流式下载（进度/断点续传），返回 *DownloadResult
 sp.UploadFile(url, "file", path, extra, ...) // multipart 上传（进度）
+sp.WSDial(wssURL, header, ...)       // WebSocket 拨号（复用代理/TLS）
 ```
 
-Response 取值方法：
+### 会话级配置
+
+| 分类 | 方法 |
+|---|---|
+| 基础 | `SetUserAgent` · `SetDefaultHeader` · `SetCloseConn` |
+| 代理 | `SetProxy` · `SetProxyPool` · `SetProxyAuto` · `SetSocks5Proxy` · `SetSystemProxy`(Windows) · `SetLocalIP` |
+| TLS | `SetVerify` · `SetTLS13` · `SetTLSClient`(bytes) · `SetTLSClientFile`(→error) · `SetmTLSClient`(bytes) · `SetmTLSClientFile`(→error) |
+| 指纹 | `SetFingerprint` · `SetOS` · `FingerprintUA` · `EnableMachineFingerprint` |
+| HTTP/3 | `SetHTTP3` · `SetHTTP3Mode` · `SetHTTP3Hook` |
+| 流控 | `SetRateLimit(qps)` · `SetMaxConcurrent(n)` |
+| 钩子 | `OnRequest` · `OnResponse` |
+| Cookie | `SetCookies` · `SetCookiesAll` · `SetCookiesToUrl` · `GetCookies` · `GetCookiesAll` · `GetCookiesMap` · `ResetCookies` · `SetCookieJar` · `GetCookieJar` · `SaveCookies`(→error) · `LoadCookies`(→error) · `CookieJsonToCookies` |
+| 日志 | `SetDebug(bool)` · `SetLogger(*log.Logger)` |
+
+### 请求级 Option（全部 35 个）
+
+| Option | 默认值 | 说明 |
+|---|---|---|
+| `OptHeader` / `OptHeaderAdds` | - | 自定义头 / 同名多值追加 |
+| `OptReferer` / `OptUserAgent` | - | 来源页 / 本次覆盖 UA |
+| `OptCookie` / `OptCookieAll` | - | 请求级 Cookie（写入 Jar）/ 根域同设 |
+| `OptTimeout(d)` | 30s | 整体生命周期（0=不限） |
+| `OptDialTimeout(d)` | 30s | TCP 拨号 |
+| `OptTLSHandshakeTimeout(d)` | 10s | TLS 握手 |
+| `OptResponseHeaderTimeout(d)` | 10s | 等待响应头 |
+| `OptReadIdleTimeout(d)` | 0（禁用） | 读响应体空闲超时 |
+| `OptWriteIdleTimeout(d)` | 0（禁用） | 上传无进展超时 |
+| `OptIdleConnTimeout(d)` | 90s | 空闲连接保活 |
+| `OptKeepAliveInterval(d)` | 30s | TCP KeepAlive 探测 |
+| `OptExpectContinueTimeout(d)` | 0 | Expect: 100-continue |
+| `OptRedirectCount(n)` | 30 | 最大重定向次数 |
+| `OptCacheFullResponse(bool)` | true | 响应体缓存到内存（大文件建议 false） |
+| `OptCloseConn(bool)` | false | 强制短连接 |
+| `OptHTTP3(bool)` / `OptHTTP3Mode(mode)` | Auto | HTTP/3 开关 / 三态 |
+| `OptContext(ctx)` | - | 请求级取消 |
+| `OptRetry(n, backoff)` | 0 次 / 1s | 重试（流式请求体自动忽略） |
+| `OptHonorRetryAfter(bool)` | true | 尊重 Retry-After 头 |
+| `OptMaxResponseSize(n)` | 0（不限） | 响应体上限（解压后计） |
+| `OptStreamBody(bool)` | false | 流式响应体 |
+| `OptMaxIdleConns` / `OptMaxIdleConnsPerHost` / `OptMaxConnsPerHost` | 0 | 连接池调优 |
+| `OptDNSOverTLS(name)` | - | DoT 预设（仅指纹模式） |
+| `OptCancelGroup(name)` | - | 取消分组 |
+| `OptTcpDelay(d)` | 0 | 连接建立后延迟 |
+| `OptResume(bool)` | false | 下载断点续传 |
+| `OptOnUploadProgress` / `OptOnDownloadProgress` / `OptOnContent` / `OptOnResponse` | - | 回调 |
+
+### Response 方法
 
 ```go
 res.GetErr()          // 错误（nil 表示成功；分组取消返回 context.Canceled）
@@ -438,15 +497,25 @@ res.GetReqUrl()       // 请求 URL
 res.GetResUrl()       // 最终响应 URL（跟随重定向后）
 res.GetReqPostData()  // 请求体（记录用，超 12KB 截断）
 res.BodyReader()      // 流式模式下的响应体 Reader（配合 OptStreamBody）
+res.Close()           // 关闭流式响应体（务必在读取完毕后调用）
+
+res.Encode = "gbk"    // 公开字段：手动指定编码（默认 "Auto"，自动检测）
 ```
 
-Cookie 读取的更多形式：
+### 调试打印族（Response 方法，输出到 stdout）
 
-```go
-sp.GetCookies(url)       // "k1=v1;k2=v2;"（按名称排序，输出稳定可复现）
-sp.GetCookiesAll(url)    // 含根域 Cookie
-sp.GetCookiesMap(url)    // map[string]string
-```
+`PrintInfo` · `PrintReqHeader(key)` · `PrintResHeader(key)` · `PrintResSetCookie` · `PrintReqUrl` · `PrintResUrl` · `PrintReqPostData` · `PrintStatusCode` · `PrintCookies(url)`
+
+### 包级函数与类型
+
+| 名称 | 说明 |
+|---|---|
+| `ns.GetCookieJson(url, "k=v")` | Cookie 字符串转 EditThisCookie 可导入 JSON |
+| `ns.LoadCA(caBytes)` / `ns.LoadCAFile(path)` | 加载 CA 证书池（File 版失败返回 error） |
+| `DownloadResult` | 下载结果：`StatusCode` · `FilePath` · `Saved`(已落盘字节) · `Total`(未知 -1) · `Resumed`(是否续传) · `Err` |
+| `MachineConfig` | 机器指纹差异化配置（`EnableMachineFingerprint` 返回，可日志展示） |
+| `H3Mode` | `H3Off` / `H3Auto` / `H3Force` |
+| `BrowserProfile` / `OSKind` | 指纹档位与操作系统常量（见「浏览器指纹」章节） |
 
 ## 版本与发布
 
