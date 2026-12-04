@@ -43,7 +43,10 @@ raw="${ver#v}"
 sed -i "s|const Version = \".*\"|const Version = \"$raw\"|" version.go
 
 git add version.go
-git commit -m "chore: release $ver"
+# version.go 已是目标版本时无 diff，跳过提交（幂等，支持直接补 tag）
+if ! git diff --cached --quiet; then
+	git commit -m "chore: release $ver"
+fi
 git tag -a "$ver" -m "nspider $ver"
 
 echo "完成: version.go 已更新为 $raw，提交并打 tag $ver"
