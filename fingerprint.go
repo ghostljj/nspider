@@ -215,6 +215,10 @@ func buildSurfClient(sp *Spider, ro *requestOptions) (*http.Client, error) {
 	if ro.http3 {
 		b = b.ForceHTTP3()
 	}
+	// H3 注入钩子（整装升级预留口：自定义 QUIC 参数 / 未来 UDP 本地绑定等）
+	if sp.h3Hook != nil {
+		b = sp.h3Hook(b)
+	}
 
 	// DNS over TLS（防 DNS 污染/劫持，仅指纹模式生效）
 	if ro.dnsOverTLS != "" {

@@ -216,14 +216,23 @@ func parseRetryAfter(value string, now time.Time) time.Duration {
 func (sp *Spider) sendOnce(method, rawURL string, body []byte, bodyReader io.Reader, contentLength int64, ro *requestOptions, res *Response) {
 	method = strings.ToUpper(method)
 
-	// Alt-Svc 自动升级 HTTP/3：服务器曾宣告 h3 且本次未显式禁用时自动尝试（仅指纹模式）
+	// HTTP/3 升级判定（仅指纹模式）：
+	//   Force（OptHTTP3(true) / SetHTTP3(true) / OptHTTP3Mode(H3Force)）→ 直接强制
+	//   Auto（默认）→ 服务器 Alt-Svc 宣告且未过期时自动升级，失败自动回退
+	//   Off（OptHTTP3(false) / OptHTTP3Mode(H3Off)）→ 完全禁用
 	roCopy := *ro
 	h3Used := false
-	if !roCopy.http3 && isSurfMode(sp) {
-		if pu, perr := url.Parse(rawURL); perr == nil && pu != nil && sp.altSvcGet(pu.Host) != "" {
+	if isSurfMode(sp) {
+		switch {
+		case roCopy.h3Mode == H3Force:
 			roCopy.http3 = true
 			h3Used = true
-			debugf(sp, "alt-svc upgrade to http/3 for %s", pu.Host)
+		case roCopy.h3Mode == H3Auto && !roCopy.http3:
+			if pu, perr := url.Parse(rawURL); perr == nil && pu != nil && sp.altSvcGet(pu.Host) != "" {
+				roCopy.http3 = true
+				h3Used = true
+				debugf(sp, "alt-svc upgrade to http/3 for %s", pu.Host)
+			}
 		}
 	}
 

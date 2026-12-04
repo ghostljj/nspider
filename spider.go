@@ -19,10 +19,13 @@ import (
 	"net/http"
 	"net/http/cookiejar"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
+	"github.com/enetx/surf"
 	"golang.org/x/net/publicsuffix"
 	"golang.org/x/time/rate"
 )
@@ -50,11 +53,13 @@ type Spider struct {
 	localIP string // 出站绑定的本地 IP
 
 	// 浏览器指纹配置
-	fingerprint     BrowserProfile // 浏览器指纹档位（BrowserDisabled 表示关闭指纹模拟）
-	osKind          OSKind         // 操作系统指纹
-	http3           bool           // 是否启用 HTTP/3 (QUIC)
-	closeConn       bool           // 是否强制短连接（Connection: close）
-	uaBeforeFingerp string         // 启用指纹前的 UA（关闭指纹时还原）
+	fingerprint     BrowserProfile                    // 浏览器指纹档位（BrowserDisabled 表示关闭指纹模拟）
+	osKind          OSKind                            // 操作系统指纹
+	http3           bool                              // H3 强制开关（SetHTTP3(true) 时置位，等价于 H3Force）
+	h3Mode          H3Mode                            // HTTP/3 升级策略（H3Off/H3Auto/H3Force，默认 H3Auto）
+	h3Hook          func(*surf.Builder) *surf.Builder // H3 注入钩子（预留：自定义 QUIC 参数/UDP 绑定等）
+	closeConn       bool                              // 是否强制短连接（Connection: close）
+	uaBeforeFingerp string                            // 启用指纹前的 UA（关闭指纹时还原）
 
 	debug bool
 
@@ -73,7 +78,7 @@ type Spider struct {
 	baseCancelCause context.CancelCauseFunc
 
 	// Alt-Svc 缓存：服务器宣告 HTTP/3 后，后续请求自动尝试 QUIC 升级（仅指纹模式）
-	altSvc   map[string]string // key: host:port，value: h3 authority
+	altSvc   map[string]*altSvcEntry // key: host:port
 	altSvcMu sync.Mutex
 
 	// 取消分组：OptCancelGroup(name) 的请求挂到对应组上下文，CancelGroup 一次取消全组
@@ -106,6 +111,7 @@ func New() *Spider {
 		defaultHeader:   map[string]string{},
 		fingerprint:     BrowserDisabled,
 		osKind:          OSDefault,
+		h3Mode:          H3Auto,
 		baseCtx:         base,
 		baseCancelCause: baseCancel,
 	}
@@ -283,8 +289,40 @@ func (sp *Spider) SetOS(kind OSKind) {
 }
 
 // SetHTTP3 启用/关闭 HTTP/3 (QUIC)。
+// true 等价于 SetHTTP3Mode(H3Force)；false 保持默认的 H3Auto（Alt-Svc 自动升级）。
 // 注意：HTTP/3 走 UDP，不支持代理与本地 IP 绑定；服务器不支持时由内部栈回退。
-func (sp *Spider) SetHTTP3(enable bool) { sp.http3 = enable }
+func (sp *Spider) SetHTTP3(enable bool) {
+	if enable {
+		sp.http3 = true
+		sp.h3Mode = H3Force
+		return
+	}
+	sp.http3 = false
+	sp.h3Mode = H3Auto
+}
+
+// H3Mode HTTP/3 升级策略。
+type H3Mode int
+
+const (
+	H3Off   H3Mode = iota // 完全禁用 HTTP/3（连 Alt-Svc 自动升级也不做）
+	H3Auto                // 默认：仅当服务器 Alt-Svc 宣告 h3 且有效期未过时自动升级（失败自动回退）
+	H3Force               // 强制走 HTTP/3（仅指纹模式生效；不支持代理与本地 IP）
+)
+
+// SetHTTP3Mode 设置 HTTP/3 升级策略（Off/Auto/Force），细粒度替代 SetHTTP3 布尔开关。
+func (sp *Spider) SetHTTP3Mode(mode H3Mode) {
+	sp.h3Mode = mode
+	sp.http3 = mode == H3Force
+}
+
+// SetHTTP3Hook 注册 H3 构建注入钩子：指纹模式构建 Surf 客户端时，
+// 在应用完 H3 设置后调用，可用于注入自定义 QUIC 参数、未来的 UDP 本地绑定等
+// 上游尚未通过 nspider 透出的能力（整装升级预留口）。
+// 返回修改后的 Builder；注册 nil 清除钩子。
+func (sp *Spider) SetHTTP3Hook(fn func(b *surf.Builder) *surf.Builder) {
+	sp.h3Hook = fn
+}
 
 // SetCloseConn 强制短连接（每次请求后关闭连接）；默认 false 使用 Keep-Alive 长连接。
 func (sp *Spider) SetCloseConn(enable bool) { sp.closeConn = enable }
@@ -510,6 +548,8 @@ func (sp *Spider) Clone() *Spider {
 	clone.fingerprint = sp.fingerprint
 	clone.osKind = sp.osKind
 	clone.http3 = sp.http3
+	clone.h3Mode = sp.h3Mode
+	clone.h3Hook = sp.h3Hook
 	clone.closeConn = sp.closeConn
 	clone.uaBeforeFingerp = sp.uaBeforeFingerp
 	clone.debug = sp.debug
@@ -518,24 +558,38 @@ func (sp *Spider) Clone() *Spider {
 
 // ————————————————————————————— Alt-Svc 自动升级 HTTP/3 —————————————————————————————
 
-// altSvcSet 记录服务器通过 Alt-Svc 头宣告的 h3 authority。
-func (sp *Spider) altSvcSet(host, authority string) {
+// altSvcEntry Alt-Svc 缓存条目（含 ma 有效期）。
+type altSvcEntry struct {
+	authority string
+	expires   time.Time // 零值表示无有效期
+}
+
+// altSvcSet 记录服务器通过 Alt-Svc 头宣告的 h3 authority（含有效期）。
+func (sp *Spider) altSvcSet(host, authority string, expires time.Time) {
 	sp.altSvcMu.Lock()
 	defer sp.altSvcMu.Unlock()
 	if sp.altSvc == nil {
-		sp.altSvc = map[string]string{}
+		sp.altSvc = map[string]*altSvcEntry{}
 	}
-	sp.altSvc[host] = authority
+	sp.altSvc[host] = &altSvcEntry{authority: authority, expires: expires}
 }
 
-// altSvcGet 查询主机是否已宣告 HTTP/3，返回 authority（未宣告返回空串）。
+// altSvcGet 查询主机是否已宣告 HTTP/3 且宣告未过期，返回 authority（未宣告/已过期返回空串）。
 func (sp *Spider) altSvcGet(host string) string {
 	sp.altSvcMu.Lock()
 	defer sp.altSvcMu.Unlock()
-	return sp.altSvc[host]
+	e, ok := sp.altSvc[host]
+	if !ok || e == nil {
+		return ""
+	}
+	if !e.expires.IsZero() && !e.expires.After(time.Now()) {
+		delete(sp.altSvc, host) // 宣告过期，清理
+		return ""
+	}
+	return e.authority
 }
 
-// recordAltSvcFromResponse 从响应头解析 Alt-Svc 并缓存 h3 宣告。
+// recordAltSvcFromResponse 从响应头解析 Alt-Svc 并缓存 h3 宣告（含 ma 有效期）。
 func (sp *Spider) recordAltSvcFromResponse(httpRes *http.Response) {
 	if httpRes == nil || httpRes.Request == nil || httpRes.Request.URL == nil {
 		return
@@ -547,19 +601,28 @@ func (sp *Spider) recordAltSvcFromResponse(httpRes *http.Response) {
 	// 格式：h3=":443"; ma=86400, h3-29=":443" 或 h3="host:443"
 	for _, part := range strings.Split(alt, ",") {
 		part = strings.TrimSpace(part)
-		idx := strings.Index(part, ";")
-		if idx >= 0 {
-			part = part[:idx]
+		authority := ""
+		var expires time.Time
+		for _, field := range strings.Split(part, ";") {
+			field = strings.TrimSpace(field)
+			if strings.HasPrefix(field, "h3=") {
+				authority = strings.Trim(strings.TrimPrefix(field, "h3="), `"`)
+				continue
+			}
+			if strings.HasPrefix(field, "ma=") {
+				if ma, err := strconv.Atoi(strings.TrimPrefix(field, "ma=")); err == nil && ma > 0 {
+					// 有效期上限 7 天，防止异常大值
+					if ma > 7*24*3600 {
+						ma = 7 * 24 * 3600
+					}
+					expires = time.Now().Add(time.Duration(ma) * time.Second)
+				}
+			}
 		}
-		part = strings.TrimSpace(part)
-		if !strings.HasPrefix(part, "h3=") || strings.HasPrefix(part, "h3-") {
-			continue
-		}
-		authority := strings.Trim(strings.TrimPrefix(part, "h3="), `"`)
 		if authority == "" || authority == "clear" {
 			continue
 		}
-		sp.altSvcSet(httpRes.Request.URL.Host, authority)
+		sp.altSvcSet(httpRes.Request.URL.Host, authority, expires)
 		return
 	}
 }

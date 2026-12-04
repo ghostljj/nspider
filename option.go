@@ -67,6 +67,10 @@ type requestOptions struct {
 	cancelGroup string        // 取消分组名：同组请求可被 CancelGroup 一次取消
 	tcpDelay    time.Duration // 连接建立后注入的延迟（限速/调试用）
 
+	// —— HTTP/3 ——
+	h3Mode     H3Mode // H3 升级策略（Off/Auto/Force）；OptHTTP3(true) 时视为 Force
+	explicitH3 bool   // 用户是否通过 OptHTTP3 显式设置过
+
 	// —— 下载 ——
 	resume bool // 断点续传（配合 DownloadFile 使用）
 
@@ -95,6 +99,7 @@ func newRequestOptions(sp *Spider, opts ...Option) *requestOptions {
 		cacheFullResponse:     true,
 		closeConn:             sp.closeConn,
 		http3:                 sp.http3,
+		h3Mode:                sp.h3Mode,
 		retryMax:              0,
 		retryWait:             time.Second,
 		honorRetryAfter:       true,
@@ -212,9 +217,26 @@ func OptCloseConn(enable bool) Option {
 	return newOption(func(ro *requestOptions) { ro.closeConn = enable })
 }
 
-// OptHTTP3 为本次请求启用/关闭 HTTP/3 (QUIC)。不支持代理与本地 IP 绑定。
+// OptHTTP3 为本次请求启用/关闭 HTTP/3 (QUIC)。true 视为 Force；不支持代理与本地 IP 绑定。
 func OptHTTP3(enable bool) Option {
-	return newOption(func(ro *requestOptions) { ro.http3 = enable })
+	return newOption(func(ro *requestOptions) {
+		ro.http3 = enable
+		ro.explicitH3 = true
+		if enable {
+			ro.h3Mode = H3Force
+		} else {
+			ro.h3Mode = H3Off // 显式关闭：连 Alt-Svc 自动升级也不做
+		}
+	})
+}
+
+// OptHTTP3Mode 为本次请求设置 H3 升级策略（Off/Auto/Force），比 OptHTTP3 布尔开关更细粒度。
+func OptHTTP3Mode(mode H3Mode) Option {
+	return newOption(func(ro *requestOptions) {
+		ro.h3Mode = mode
+		ro.explicitH3 = true
+		ro.http3 = mode == H3Force
+	})
 }
 
 // OptContext 为本次请求绑定上下文，ctx 取消则请求终止。

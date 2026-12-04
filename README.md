@@ -62,7 +62,7 @@ func main() {
 sp := ns.New()
 sp.SetFingerprint(ns.BrowserChromeStable)  // Chrome 158 最新稳定档（TLS 1.3 + HTTP/2 指纹 + Client Hints）
 sp.SetOS(ns.OSWindows)                     // 系统：Windows/macOS/Linux/Android/iOS/Random
-sp.SetHTTP3(true)                          // HTTP/3 (QUIC) 指纹（不支持代理）
+sp.SetHTTP3(true)                          // HTTP/3 强制模式（等价 SetHTTP3Mode(H3Force)，不支持代理）
 
 // 指纹档位（surf v1.0.256，随上游升级而更新）：
 //   Chrome：BrowserChromeStable / BrowserChrome158（历史 Chrome 版本模板上游已移除）
@@ -254,8 +254,29 @@ sp.SetFingerprint(ns.BrowserChromeStable)
 res := sp.Get(url,
 	ns.OptDNSOverTLS("cloudflare"), // google/cloudflare/adguard/alidns/quad9（指纹模式）
 )
-// Alt-Svc：服务器响应头宣告 h3 后，后续同主机请求自动尝试 HTTP/3 升级（失败自动回退）
 ```
+
+### HTTP/3 三态模式（整装升级）
+
+```go
+// H3Mode：Off（完全禁用） / Auto（默认，Alt-Svc 宣告后自动升级，失败回退） / Force（强制 H3）
+sp.SetHTTP3Mode(ns.H3Auto)   // 显式三态设置
+sp.SetHTTP3(true)            // 兼容开关：true→Force，false→回到 Auto；彻底禁用请用 SetHTTP3Mode(ns.H3Off)
+sp.SetHTTP3(false)
+
+// 请求级覆盖
+sp.Get(url, ns.OptHTTP3Mode(ns.H3Force))
+sp.Get(url, ns.OptHTTP3(false)) // 本次禁用
+
+// 整装升级预留口：指纹模式构建 Surf 客户端时注入自定义 QUIC 参数等上游未透出能力
+// （需要 import "github.com/enetx/surf"）
+sp.SetHTTP3Hook(func(b *surf.Builder) *surf.Builder {
+	return b // 在此链式调用 surf Builder 的高级选项
+})
+```
+
+- Alt-Svc 升级依据服务器响应头 `Alt-Svc: h3=":443"; ma=3600`，有效期按 `ma=` 计算（上限 7 天），过期自动失效；无 `ma=` 时会话级有效。
+- H3 升级失败自动回退 HTTP/2，对调用方透明。
 
 ## 机器指纹差异化（单机防关联）
 
