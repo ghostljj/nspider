@@ -404,6 +404,7 @@ sp.GetCookiesMap(url)    // map[string]string
 ## 版本与发布
 
 Go 模块的版本号就是 git tag（语义化版本），代码内嵌版本可用 `nspider.Version` 读取。
+完整发布流程（含版本规则、验证与撤回处理）见 [docs/RELEASE.md](docs/RELEASE.md)。
 
 ```sh
 # 发新版本：自动更新 version.go → 提交 → 打 tag（本地操作）
