@@ -19,7 +19,7 @@ func main() {
 	// sp.SetLocalIP("192.168.1.100")
 	sp.SetFingerprint(ns.BrowserChromeStable)
 	sp.SetOS(ns.OSWindows)
-	// sp.SetTLS13(true) // 强制 TLS 1.3
+	// sp.SetTLS13(true) // 强制  TLS 1.3
 	// sp.SetHTTP3(true) // HTTP/3 (QUIC)
 
 	fmt.Println("指纹 UA:", sp.FingerprintUA())
