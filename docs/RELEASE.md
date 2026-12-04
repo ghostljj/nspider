@@ -17,24 +17,31 @@ Go 模块的版本号 = **git tag**（语义化版本 `vMAJOR.MINOR.PATCH`），
 - 所有 `import` 同步加 `/v2`
 - 目录名不用改
 
-## 二、日常发布（三步）
+## 二、日常发布（一条命令）
 
 ```sh
-# 1. 确认工作区干净（脚本会强制检查）
-git status
-
-# 2. 一键发布：自动更新 version.go → 提交 "chore: release vX.Y.Z" → 打 tag（仅本地）
 ./scripts/release.sh v1.1.0        # v 前缀可省略，写 1.1.0 也行
-
-# 3. 推送
-git push origin main --tags
 ```
+
+上面这条命令依次完成：更新 `version.go` → 提交 `chore: release vX.Y.Z` → 打附注 tag → 推送 `main` 与 tag。
+
+变体：
+
+```sh
+./scripts/release.sh v1.1.0 --no-push        # 只做本地提交与 tag，不推送
+./scripts/release.sh v1.1.0 --release        # 推送后建 GitHub Release（说明由提交历史自动生成）
+./scripts/release.sh v1.1.0 --release -n notes.md   # 用自定义说明文件
+```
+
+**脚本不打包任何产物**：Go 库直接由 tag 分发，`go get` 即可拉取，没有 zip 之类的附件。
 
 脚本内置的保护（触发即退出，不会发布脏东西）：
 - 版本号格式校验（必须 `vX.Y.Z`）
 - 工作区有未提交改动时拒绝（version.go 除外）
 - tag 已存在时拒绝（防止重复发布/降版）
 - `version.go` 已是目标版本时跳过提交（幂等，可用来直接补 tag）
+- `--no-push` 与 `--release` 同时给出时拒绝（Release 必须先推送）
+- `--release` 前检查 `gh` 已安装、说明文件存在
 
 ## 三、发布后验证
 
@@ -74,8 +81,12 @@ git tag -d v1.1.0                    # 删本地 tag
 ```
 已经有人引用了就别删——再发一个 patch 版本修复。Go 模块代理对已获取的版本有缓存，删除 tag 无法撤回历史。
 
-**Q: 想给版本附说明？**
-脚本打的是附注 tag（`git tag -a`），可事后补充 Release Notes：
+**Q: 想给版本写 Release 说明？**
+加 `--release` 即可在推送后自动创建 Release，说明默认由提交历史生成；要自定义就给一个说明文件：
+```sh
+./scripts/release.sh v1.1.0 --release -n notes.md
+```
+若 Release 这一步失败（例如 `gh` 未登录），tag 其实已经推送成功，事后单独补即可：
 ```sh
 gh release create v1.1.0 --generate-notes
 ```
