@@ -47,6 +47,68 @@ func TestGet(t *testing.T) {
 	}
 }
 
+// TestJsonHelpersPreserveHeaders 确保 GetJson 补 Accept 时不会覆盖调用方自定义头，
+// 且 JSON 方法设置 Content-Type/Accept 时大小写不敏感。
+func TestJsonHelpersPreserveHeaders(t *testing.T) {
+	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Sign") != "s" {
+			t.Errorf("X-Sign 被覆盖: %q", r.Header.Get("X-Sign"))
+		}
+		if r.Header.Get("V-HUCode") != "h" {
+			t.Errorf("V-HUCode 被覆盖: %q", r.Header.Get("V-HUCode"))
+		}
+		if r.Header.Get("Accept") != "application/json, text/plain, */*" {
+			t.Errorf("Accept 错误: %q", r.Header.Get("Accept"))
+		}
+		_, _ = w.Write([]byte("ok"))
+	})
+
+	sp := New()
+	res := sp.GetJson(srv.URL, OptHeader(map[string]string{
+		"X-Sign":   "s",
+		"V-HUCode": "h",
+	}))
+	if res.GetErr() != nil {
+		t.Fatalf("GetJson 出错: %v", res.GetErr())
+	}
+
+	// GetJson 的 Accept 只是默认值，调用方显式设置（含小写键）应保留。
+	srv2 := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Accept") != "custom/accept" {
+			t.Errorf("调用方显式 Accept 被覆盖: %q", r.Header.Get("Accept"))
+		}
+		_, _ = w.Write([]byte("ok"))
+	})
+	res2 := sp.GetJson(srv2.URL, OptHeader(map[string]string{"accept": "custom/accept"}))
+	if res2.GetErr() != nil {
+		t.Fatalf("GetJson 出错: %v", res2.GetErr())
+	}
+
+	// PostJson 会强制 JSON 头；大小写不同的同名头应被确定性地替换，而不是随机生效。
+	srv3 := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.Header.Get("Accept"), "application/json") {
+			t.Errorf("Accept 错误: %q", r.Header.Get("Accept"))
+		}
+		if vals := r.Header.Values("Accept"); len(vals) != 1 {
+			t.Errorf("Accept 出现多个值: %v", vals)
+		}
+		if !strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+			t.Errorf("Content-Type 错误: %q", r.Header.Get("Content-Type"))
+		}
+		if vals := r.Header.Values("Content-Type"); len(vals) != 1 {
+			t.Errorf("Content-Type 出现多个值: %v", vals)
+		}
+		_, _ = w.Write([]byte("ok"))
+	})
+	res3 := sp.PostJson(srv3.URL, `{"id":1}`, OptHeader(map[string]string{
+		"accept":       "custom/accept",
+		"content-type": "text/plain",
+	}))
+	if res3.GetErr() != nil {
+		t.Fatalf("PostJson 出错: %v", res3.GetErr())
+	}
+}
+
 // TestPostForm 表单 POST。
 func TestPostForm(t *testing.T) {
 	srv := newTestServer(t, func(w http.ResponseWriter, r *http.Request) {

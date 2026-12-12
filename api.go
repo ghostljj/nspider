@@ -12,15 +12,16 @@ func (sp *Spider) Get(strUrl string, opts ...Option) *Response {
 }
 
 // GetJson 发送 GET 请求并设置 Accept: application/json（偏好接收 JSON）。
+// 只补默认值，不会替换调用方通过 OptHeader 传入的 sign、V-HUCode 等请求头。
 func (sp *Spider) GetJson(strUrl string, opts ...Option) *Response {
-	opts = append(opts, OptHeader(map[string]string{"Accept": "application/json, text/plain, */*"}))
+	opts = append(opts, optHeaderDefault("Accept", "application/json, text/plain, */*"))
 	return sp.send("GET", strUrl, nil, nil, -1, newRequestOptions(sp, opts...))
 }
 
 // Post 发送 POST 请求，body 为表单字符串（application/x-www-form-urlencoded）。
 func (sp *Spider) Post(strUrl, strPostData string, opts ...Option) *Response {
 	ro := newRequestOptions(sp, opts...)
-	ro.headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+	setHeader(ro.headers, "Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 	return sp.send("POST", strUrl, []byte(strPostData), nil, -1, ro)
 }
 
@@ -36,8 +37,8 @@ func (sp *Spider) PostForm(strUrl string, form map[string]string, opts ...Option
 // PostJson 发送 POST JSON 请求（自动设置 Content-Type）。
 func (sp *Spider) PostJson(strUrl, strJsonData string, opts ...Option) *Response {
 	ro := newRequestOptions(sp, opts...)
-	ro.headers["Content-Type"] = "application/json;charset=UTF-8"
-	ro.headers["Accept"] = "application/json, text/plain, */*"
+	setHeader(ro.headers, "Content-Type", "application/json;charset=UTF-8")
+	setHeader(ro.headers, "Accept", "application/json, text/plain, */*")
 	return sp.send("POST", strUrl, []byte(strJsonData), nil, -1, ro)
 }
 
@@ -49,30 +50,30 @@ func (sp *Spider) PostBytes(strUrl string, data []byte, opts ...Option) *Respons
 // Put 发送 PUT 请求（表单）。
 func (sp *Spider) Put(strUrl, strPostData string, opts ...Option) *Response {
 	ro := newRequestOptions(sp, opts...)
-	ro.headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+	setHeader(ro.headers, "Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 	return sp.send("PUT", strUrl, []byte(strPostData), nil, -1, ro)
 }
 
 // PutJson 发送 PUT JSON 请求。
 func (sp *Spider) PutJson(strUrl, strJsonData string, opts ...Option) *Response {
 	ro := newRequestOptions(sp, opts...)
-	ro.headers["Content-Type"] = "application/json;charset=UTF-8"
-	ro.headers["Accept"] = "application/json, text/plain, */*"
+	setHeader(ro.headers, "Content-Type", "application/json;charset=UTF-8")
+	setHeader(ro.headers, "Accept", "application/json, text/plain, */*")
 	return sp.send("PUT", strUrl, []byte(strJsonData), nil, -1, ro)
 }
 
 // Patch 发送 PATCH 请求（表单）。
 func (sp *Spider) Patch(strUrl, strPostData string, opts ...Option) *Response {
 	ro := newRequestOptions(sp, opts...)
-	ro.headers["Content-Type"] = "application/x-www-form-urlencoded; charset=UTF-8"
+	setHeader(ro.headers, "Content-Type", "application/x-www-form-urlencoded; charset=UTF-8")
 	return sp.send("PATCH", strUrl, []byte(strPostData), nil, -1, ro)
 }
 
 // PatchJson 发送 PATCH JSON 请求。
 func (sp *Spider) PatchJson(strUrl, strJsonData string, opts ...Option) *Response {
 	ro := newRequestOptions(sp, opts...)
-	ro.headers["Content-Type"] = "application/json;charset=UTF-8"
-	ro.headers["Accept"] = "application/json, text/plain, */*"
+	setHeader(ro.headers, "Content-Type", "application/json;charset=UTF-8")
+	setHeader(ro.headers, "Accept", "application/json, text/plain, */*")
 	return sp.send("PATCH", strUrl, []byte(strJsonData), nil, -1, ro)
 }
 
@@ -84,8 +85,8 @@ func (sp *Spider) Delete(strUrl string, opts ...Option) *Response {
 // DeleteJson 发送 DELETE 请求并携带 JSON 请求体。
 func (sp *Spider) DeleteJson(strUrl, strJsonData string, opts ...Option) *Response {
 	ro := newRequestOptions(sp, opts...)
-	ro.headers["Content-Type"] = "application/json;charset=UTF-8"
-	ro.headers["Accept"] = "application/json, text/plain, */*"
+	setHeader(ro.headers, "Content-Type", "application/json;charset=UTF-8")
+	setHeader(ro.headers, "Accept", "application/json, text/plain, */*")
 	return sp.send("DELETE", strUrl, []byte(strJsonData), nil, -1, ro)
 }
 

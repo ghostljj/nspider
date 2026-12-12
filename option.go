@@ -129,6 +129,37 @@ func OptHeaderAdds(headerAdds map[string][]string) Option {
 	return newOption(func(ro *requestOptions) { ro.headerAdds = headerAdds })
 }
 
+// setHeader 以大小写不敏感的方式设置请求头。
+// 直接写 map["Accept"] 时，如果调用方传的是 "accept"，map 里会同时存在两个键，
+// send 阶段会随机覆盖；统一走这里可以避免这种不确定性。
+func setHeader(headers map[string]string, key, value string) {
+	if headers == nil {
+		return
+	}
+	for k := range headers {
+		if strings.EqualFold(k, key) {
+			delete(headers, k)
+			break
+		}
+	}
+	headers[key] = value
+}
+
+// optHeaderDefault 仅当调用方未显式设置同名头（大小写不敏感）时写入默认值。
+func optHeaderDefault(key, value string) Option {
+	return newOption(func(ro *requestOptions) {
+		if ro.headers == nil {
+			ro.headers = map[string]string{}
+		}
+		for k := range ro.headers {
+			if strings.EqualFold(k, key) {
+				return
+			}
+		}
+		ro.headers[key] = value
+	})
+}
+
 // OptReferer 设置 Referer 请求头（来源页）。
 func OptReferer(referer string) Option {
 	return newOption(func(ro *requestOptions) { ro.referer = referer })
