@@ -165,6 +165,12 @@ func buildClient(sp *Spider, ro *requestOptions) *http.Client {
 			}
 			return nil
 		}
+	} else {
+		// 0 或负数：显式禁用自动跟随，3xx 原样返回给调用方（由调用方读 Location 自己决定下一跳）。
+		// 登录/授权类流程需要逐跳记录 Cookie 与落地 URL，不能交给 Transport 静默跟完。
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
 	}
 	return client
 }

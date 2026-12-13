@@ -275,6 +275,11 @@ func buildSurfClient(sp *Spider, ro *requestOptions) (*http.Client, error) {
 			}
 			return nil
 		}
+	} else {
+		// 0 或负数：禁用自动跟随，3xx 原样返回（与标准模式 buildClient 语义一致）
+		client.CheckRedirect = func(req *http.Request, via []*http.Request) error {
+			return http.ErrUseLastResponse
+		}
 	}
 	return client, nil
 }

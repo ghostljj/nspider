@@ -233,6 +233,7 @@ func OptExpectContinueTimeout(d time.Duration) Option {
 // ————————————————————————————— 行为 —————————————————————————————
 
 // OptRedirectCount 设置最大重定向次数（默认 30）。
+// 传 0 或负数表示禁用自动跟随：3xx 原样返回，调用方可读响应头中的 Location 自己决定下一跳。
 func OptRedirectCount(n int) Option {
 	return newOption(func(ro *requestOptions) { ro.redirectCount = n })
 }

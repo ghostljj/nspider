@@ -119,6 +119,23 @@ jsonStr := ns.GetCookieJson(url, "k=v")              // 生成 EditThisCookie �
 sp.CookieJsonToCookies(url, jsonStr)                 // 反向导入
 ```
 
+### 整套 Cookie 导出（登录态跨会话传递）
+
+`http.CookieJar` 本身无法枚举，登录/授权流程结束后往往需要把整套 Cookie 一次性导出。内置记录式 Jar 会保留写入记录，因此可直接快照：
+
+```go
+entries := sp.CookieEntries()   // []CookieEntry：Domain/Path/Name/Value/Secure/HttpOnly/Expires，已过滤过期条目
+s := sp.DumpCookies()           // "k1=v1; k2=v2"，同名以最后一次为准，按记录顺序
+m := sp.CookiesMap()            // map[string]string，需要按名取值时用
+names := sp.CookieNames()       // []string，去重升序
+n := sp.CookieCount()           // 去重后的 Cookie 名数量
+
+collect.SetCookiesAll(sp.DumpCookies())  // 登录会话 -> 采集会话
+```
+
+- 仅**内置 Jar** 支持；通过 `SetCookieJar` 换成自定义 Jar 时，`CookieEntries` 返回 `nil`，其余导出方法返回空值。
+- `DumpCookies` 与 `SaveCookies` 的区别：前者是内存快照的整串拼接（便于注入/跨进程、不含域与过期信息），后者是落盘 JSON（保留域、路径、过期时间，可 `LoadCookies` 还原）。
+
 ## 超时配置（time.Duration）
 
 ```go
@@ -465,7 +482,7 @@ sp.WSDial(wssURL, header, ...)       // WebSocket 拨号（复用代理/TLS）
 | HTTP/3 | `SetHTTP3` · `SetHTTP3Mode` · `SetHTTP3Hook` |
 | 流控 | `SetRateLimit(qps)` · `SetMaxConcurrent(n)` |
 | 钩子 | `OnRequest` · `OnResponse` |
-| Cookie | `SetCookies` · `SetCookiesAll` · `SetCookiesToUrl` · `GetCookies` · `GetCookiesAll` · `GetCookiesMap` · `ResetCookies` · `SetCookieJar` · `GetCookieJar` · `SaveCookies`(→error) · `LoadCookies`(→error) · `CookieJsonToCookies` |
+| Cookie | `SetCookies` · `SetCookiesAll` · `SetCookiesToUrl` · `GetCookies` · `GetCookiesAll` · `GetCookiesMap` · `CookieEntries` · `DumpCookies` · `CookiesMap` · `CookieNames` · `CookieCount` · `ResetCookies` · `SetCookieJar` · `GetCookieJar` · `SaveCookies`(→error) · `LoadCookies`(→error) · `CookieJsonToCookies` |
 | 日志 | `SetDebug(bool)` · `SetLogger(*log.Logger)` |
 
 ### 请求级 Option（全部 35 个）
@@ -484,7 +501,7 @@ sp.WSDial(wssURL, header, ...)       // WebSocket 拨号（复用代理/TLS）
 | `OptIdleConnTimeout(d)` | 90s | 空闲连接保活 |
 | `OptKeepAliveInterval(d)` | 30s | TCP KeepAlive 探测 |
 | `OptExpectContinueTimeout(d)` | 0 | Expect: 100-continue |
-| `OptRedirectCount(n)` | 30 | 最大重定向次数 |
+| `OptRedirectCount(n)` | 30 | 最大重定向次数（0 或负数=禁用自动跟随，3xx 原样返回） |
 | `OptCacheFullResponse(bool)` | true | 响应体缓存到内存（大文件建议 false） |
 | `OptCloseConn(bool)` | false | 强制短连接 |
 | `OptHTTP3(bool)` / `OptHTTP3Mode(mode)` | Auto | HTTP/3 开关 / 三态 |
