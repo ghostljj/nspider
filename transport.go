@@ -35,17 +35,8 @@ func buildTransport(sp *Spider, ro *requestOptions) *http.Transport {
 		ts.MaxConnsPerHost = ro.maxConnsPerHost
 	}
 
-	// TLS 配置：优先自定义证书；其次按 verify 决定是否跳过校验
-	tlsCfg := &tls.Config{InsecureSkipVerify: !sp.verify}
-	if sp.tlsConfig != nil {
-		cfg := sp.tlsConfig.Clone()
-		cfg.InsecureSkipVerify = !sp.verify
-		tlsCfg = cfg
-	}
-	if sp.tls13Only {
-		tlsCfg.MinVersion = tls.VersionTLS13
-	}
-	ts.TLSClientConfig = tlsCfg
+	// TLS 配置：证书 / 校验开关 / 最低版本 / 曲线偏好
+	ts.TLSClientConfig = buildTLSConfig(sp)
 
 	// 代理：代理池轮换（round-robin）优先，其次默认代理，最后环境变量
 	if proxyURL := sp.nextProxy(); proxyURL != "" {
@@ -87,6 +78,23 @@ func buildTransport(sp *Spider, ro *requestOptions) *http.Transport {
 		}
 	}
 	return ts
+}
+
+// buildTLSConfig 汇总会话级 TLS 配置：CA / 客户端证书、证书校验开关、最低版本、曲线偏好。
+// 返回值总是新对象，调用方可安全修改而不影响会话。
+func buildTLSConfig(sp *Spider) *tls.Config {
+	cfg := &tls.Config{InsecureSkipVerify: !sp.verify}
+	if sp.tlsConfig != nil {
+		cfg = sp.tlsConfig.Clone()
+		cfg.InsecureSkipVerify = !sp.verify
+	}
+	if sp.tls13Only {
+		cfg.MinVersion = tls.VersionTLS13
+	}
+	if len(sp.tlsCurves) > 0 {
+		cfg.CurvePreferences = append([]tls.CurveID(nil), sp.tlsCurves...)
+	}
+	return cfg
 }
 
 // newDialer 构建带本地 IP 绑定与超时的拨号器。

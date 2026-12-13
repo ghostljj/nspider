@@ -2,6 +2,7 @@ package nspider
 
 import (
 	"context"
+	"crypto/tls"
 	"io"
 	"net"
 	"net/url"
@@ -122,5 +123,62 @@ func TestBuildTransportProxyMatrix(t *testing.T) {
 	ts = buildTransport(sp, ro)
 	if ts.Proxy != nil || ts.DialContext == nil {
 		t.Error("SOCKS5 代理配置错误")
+	}
+}
+
+// TestBuildTLSConfig 会话级 TLS 配置（校验开关 / 最低版本 / 曲线偏好）的接线与隔离。
+func TestBuildTLSConfig(t *testing.T) {
+	// 默认：跳过证书校验、不限定最低版本、曲线交给 Go 默认集合（含 PQ 组）
+	sp := New()
+	cfg := buildTLSConfig(sp)
+	if !cfg.InsecureSkipVerify || cfg.MinVersion != 0 || cfg.CurvePreferences != nil {
+		t.Errorf("默认 TLS 配置错误: verify=%v min=%x curves=%v",
+			cfg.InsecureSkipVerify, cfg.MinVersion, cfg.CurvePreferences)
+	}
+
+	// 显式曲线：仅声明传统组，TLS 版本范围不变
+	sp.SetTLSCurves(tls.X25519, tls.CurveP256)
+	cfg = buildTLSConfig(sp)
+	if len(cfg.CurvePreferences) != 2 || cfg.CurvePreferences[0] != tls.X25519 || cfg.CurvePreferences[1] != tls.CurveP256 {
+		t.Errorf("曲线偏好未生效: %v", cfg.CurvePreferences)
+	}
+	if cfg.MinVersion != 0 {
+		t.Errorf("曲线设置不应改变 TLS 版本范围: min=%x", cfg.MinVersion)
+	}
+
+	// 与 SetTLS13 叠加：两者互不覆盖
+	sp.SetVerify(true)
+	sp.SetTLS13(true)
+	cfg = buildTLSConfig(sp)
+	if cfg.InsecureSkipVerify || cfg.MinVersion != tls.VersionTLS13 || len(cfg.CurvePreferences) != 2 {
+		t.Errorf("TLS13 + 曲线叠加错误: verify=%v min=%x curves=%v",
+			cfg.InsecureSkipVerify, cfg.MinVersion, cfg.CurvePreferences)
+	}
+
+	// 返回值为副本：外部修改不污染会话配置
+	cfg.CurvePreferences[0] = tls.CurveP384
+	if got := buildTLSConfig(sp).CurvePreferences[0]; got != tls.X25519 {
+		t.Errorf("会话曲线配置被外部修改污染: %v", got)
+	}
+
+	// 空参数恢复默认曲线集合
+	sp.SetTLSCurves()
+	if got := buildTLSConfig(sp).CurvePreferences; got != nil {
+		t.Errorf("SetTLSCurves() 未恢复默认曲线: %v", got)
+	}
+
+	// 带 CA 的 TLS 配置下曲线同样生效，且 CA 不被丢弃
+	sp = New()
+	sp.SetTLSClient(nil) // LoadCA 对无法解析的内容返回空池，此处只验证接线
+	sp.SetTLSCurves(tls.X25519)
+	cfg = buildTLSConfig(sp)
+	if cfg.RootCAs == nil || len(cfg.CurvePreferences) != 1 {
+		t.Errorf("CA + 曲线组合错误: rootCAs=%v curves=%v", cfg.RootCAs, cfg.CurvePreferences)
+	}
+
+	// Clone 继承曲线配置
+	clone := sp.Clone()
+	if got := buildTLSConfig(clone).CurvePreferences; len(got) != 1 || got[0] != tls.X25519 {
+		t.Errorf("Clone 未继承曲线配置: %v", got)
 	}
 }

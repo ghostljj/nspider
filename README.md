@@ -17,7 +17,7 @@ go get -u github.com/ghostljj/nspider
 - **全维度超时**：拨号 / 整体 / TLS 握手 / 响应头 / 读空闲 / 写空闲 / 空闲连接 / TCP KeepAlive / Expect 100-continue
 - **浏览器指纹模拟**（基于 enetx/surf v1.0.256，当前最新）：uTLS JA3/JA4 TLS 指纹、HTTP/2 SETTINGS 指纹、HTTP/3 QUIC/QPACK 指纹、头顺序、Client Hints，Chrome 158 / Firefox 160 / Safari 26.3 / iOS / Android 全平台档位
 - **代理**：HTTP(S)、SOCKS5（含认证，`socks5://user:pass@host:port`）、环境变量自动代理、本地 IP 绑定
-- **TLS**：强制 TLS 1.3、单向 TLS（CA）、双向 mTLS 客户端证书
+- **TLS**：强制 TLS 1.3、加密曲线偏好（CurvePreferences，可摘掉 PQ 组规避网关协议错误）、单向 TLS（CA）、双向 mTLS 客户端证书
 - **HTTP/3 (QUIC)** 三态模式：Off / Auto（Alt-Svc 自动升级，`ma=` 有效期）/ Force（强制 QUIC）+ 构建钩子预留口
 - **失败重试**：网络错误 / 5xx 自动重试 + 退避
 - **编码自动检测**：GBK / GB18030 / Big5 / UTF-16 自动转码（基于 golang.org/x/text）
@@ -154,6 +154,23 @@ err := sp.SetTLSClientFile("server.ca")             // 单向 TLS（CA 校验）
 err = sp.SetmTLSClientFile("client.crt", "client.key", "server.ca") // 双向 mTLS
 sp.SetVerify(true)                                  // 标准证书校验（默认跳过）
 ```
+
+### 加密曲线（CurvePreferences）
+
+Go 从 1.24 起在 ClientHello 默认带后量子组（`X25519MLKEM768` 等）。少数站点的前置网关
+在 `supported_versions` 同时含 TLS 1.2/1.3 时走兼容回退分支，遇到 PQ / TLS 1.3 专属组会直接断连，
+表现为 `stream error: ... PROTOCOL_ERROR`、`server closed abruptly (missing close_notify)` 或 `status=0`。
+此时把曲线收紧为传统组即可，TLS 版本范围不必动：
+
+```go
+sp.SetTLSCurves(tls.X25519)                  // 只声明 X25519，保留 TLS 1.2 + 1.3
+sp.SetTLSCurves(tls.X25519, tls.CurveP256)   // 需要兼容老服务端时多留一组
+sp.SetTLSCurves()                            // 不传参 = 恢复 Go 默认集合（含 PQ 组）
+```
+
+- 仅标准模式生效；指纹模式的 ClientHello 由档位（uTLS）决定，不做覆盖（否则破坏指纹一致性）。
+- 相比 `SetTLS13(true)`，曲线收紧不牺牲 TLS 1.2 兼容性，是这类网关问题的首选解法。
+- `SetTLSCurves` 与 `SetTLS13`、`SetTLSClient`/`SetmTLSClient`（CA / 客户端证书）互不覆盖，可叠加使用。
 
 ## 下载（进度 + 断点续传）
 
@@ -443,7 +460,7 @@ sp.WSDial(wssURL, header, ...)       // WebSocket 拨号（复用代理/TLS）
 |---|---|
 | 基础 | `SetUserAgent` · `SetDefaultHeader` · `SetCloseConn` |
 | 代理 | `SetProxy` · `SetProxyPool` · `SetProxyAuto` · `SetSocks5Proxy` · `SetSystemProxy`(Windows) · `SetLocalIP` |
-| TLS | `SetVerify` · `SetTLS13` · `SetTLSClient`(bytes) · `SetTLSClientFile`(→error) · `SetmTLSClient`(bytes) · `SetmTLSClientFile`(→error) |
+| TLS | `SetVerify` · `SetTLS13` · `SetTLSCurves`(变参) · `SetTLSClient`(bytes) · `SetTLSClientFile`(→error) · `SetmTLSClient`(bytes) · `SetmTLSClientFile`(→error) |
 | 指纹 | `SetFingerprint` · `SetOS` · `FingerprintUA` · `EnableMachineFingerprint` |
 | HTTP/3 | `SetHTTP3` · `SetHTTP3Mode` · `SetHTTP3Hook` |
 | 流控 | `SetRateLimit(qps)` · `SetMaxConcurrent(n)` |
@@ -541,3 +558,4 @@ git push origin main --tags
 2. 指纹模式下请勿随意覆盖 `User-Agent`，会破坏与 TLS 指纹的一致性。
 3. `Send` 流式上传未知长度时使用分块传输编码（`contentLength` 传 -1），部分服务器不支持。
 4. 默认跳过 HTTPS 证书校验（爬虫友好）；生产环境请 `SetVerify(true)`。
+5. 默认曲线集合含后量子组（Go 1.24+）。若某站点报 `PROTOCOL_ERROR` / `server closed abruptly` / 连接被意外关闭，先用 `SetTLSCurves(tls.X25519)` 收紧曲线复测，再考虑 `SetTLS13(true)`。

@@ -40,9 +40,10 @@ type Spider struct {
 	defaultHeader map[string]string
 
 	// TLS 配置
-	verify    bool        // 是否校验服务器证书（默认 false 跳过校验）
-	tlsConfig *tls.Config // 自定义证书配置（CA / 客户端证书），设置后自动开启校验
-	tls13Only bool        // 强制最低 TLS 版本为 1.3
+	verify    bool          // 是否校验服务器证书（默认 false 跳过校验）
+	tlsConfig *tls.Config   // 自定义证书配置（CA / 客户端证书），设置后自动开启校验
+	tls13Only bool          // 强制最低 TLS 版本为 1.3
+	tlsCurves []tls.CurveID // 显式声明的椭圆曲线偏好（nil 表示使用 Go 默认集合，含 PQ 组）
 
 	// 代理配置
 	proxyURL  string   // 默认代理地址：http(s)://user:pass@host:port 或 socks5://user:pass@host:port
@@ -215,6 +216,30 @@ func (sp *Spider) SetVerify(verify bool) { sp.verify = verify }
 // SetTLS13 强制 TLS 最低版本为 1.3。
 // 指纹模式下现代浏览器档位（Chrome 120+/Firefox 105+ 等）默认即使用 TLS 1.3。
 func (sp *Spider) SetTLS13(enable bool) { sp.tls13Only = enable }
+
+// SetTLSCurves 设置客户端在 ClientHello 中声明支持的椭圆曲线（对应 tls.Config.CurvePreferences）。
+// 不调用或传空参数表示使用 Go 默认曲线集合（含 X25519MLKEM768 等后量子组）。
+//
+// 用途：部分站点前置网关对 "supported_versions 同时含 TLS 1.2/1.3 + TLS 1.3 专属或
+// 后量子组" 的 ClientHello 走兼容回退分支并直接断连（典型表现为
+// `PROTOCOL_ERROR`、`server closed abruptly`、`status=0`）。此时将曲线收紧为
+// 传统组（如 []tls.CurveID{tls.X25519}）即可在保留 TLS 1.2+1.3 全版本范围的前提下规避，
+// 相比 SetTLS13(true) 不牺牲低版本兼容性。
+//
+// 示例：
+//
+//	sp.SetTLSCurves(tls.X25519, tls.CurveP256) // 只声明传统曲线组
+//	sp.SetTLSCurves()                          // 恢复默认（含 PQ 组）
+//
+// 注意：仅标准模式生效；指纹模式的 ClientHello 由档位（uTLS）决定，
+// 显式覆盖会破坏指纹一致性，故不参与。
+func (sp *Spider) SetTLSCurves(curves ...tls.CurveID) {
+	if len(curves) == 0 {
+		sp.tlsCurves = nil
+		return
+	}
+	sp.tlsCurves = append([]tls.CurveID(nil), curves...)
+}
 
 // SetTLSClient 单向 TLS：使用指定 CA 证书链校验服务器（bytes 形式）。
 func (sp *Spider) SetTLSClient(serverCA []byte) {
@@ -542,6 +567,7 @@ func (sp *Spider) Clone() *Spider {
 		clone.tlsConfig = sp.tlsConfig.Clone()
 	}
 	clone.tls13Only = sp.tls13Only
+	clone.tlsCurves = append([]tls.CurveID(nil), sp.tlsCurves...)
 	clone.proxyURL = sp.proxyURL
 	clone.proxyAuto = sp.proxyAuto
 	sp.mu.Lock()
